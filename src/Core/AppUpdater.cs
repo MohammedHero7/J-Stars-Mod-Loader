@@ -37,7 +37,7 @@ public sealed class UpdateCheckResult
 
 public static class AppUpdater
 {
-    public const string AppVersion = "1.2.1";
+    public const string AppVersion = "1.2.2";
 
     // Optional: set to "YourUsername/YourRepo" before building to bake a default GitHub repo into the EXE.
     // Users or distributors can also set it in Settings (config.json -> "update_repo") or drop an "update-repo.txt" file beside JStarsModLoader.exe.

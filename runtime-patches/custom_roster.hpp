@@ -116,35 +116,31 @@ inline void __attribute__((sysv_abi)) SubHeapInitHook(
     uint32_t expanded = size;
     if (size > 0) {
         if (heap_idx == 2) {
-            // IORAM (_i.pak geometry buffers): vanilla fighters are capped at 0x87000 (540 KB)!
-            // Expand fighter/map geometry pools to 24 MB - 64 MB (out of 1 GB master Ioram heap).
-            if (size >= 0x40000u) {
-                const uint64_t scaled = static_cast<uint64_t>(size) * 8ull;
-                expanded = static_cast<uint32_t>(std::min<uint64_t>(
-                    std::max<uint64_t>(scaled, 24ull * 1024ull * 1024ull),
-                    64ull * 1024ull * 1024ull));
-            } else {
-                expanded = std::max<uint32_t>(size * 4u, 1024u * 1024u);
+            // IORAM (_i.pak geometry buffers, 1,024 MB master heap):
+            // Vanilla Battle/CSS fighters are choked to 0x87000 (540 KB), Map to 0x1a3000 (1.64 MB), Common to 0x2c6000 (2.77 MB).
+            // Permanent pools are 0x1e0000 (1.88 MB x6). Keep total well below 400 MB / 1,024 MB!
+            if (size == 0x87000u || size == 0x1a3000u || size == 0x2c6000u) {
+                expanded = 24u * 1024u * 1024u; // 24 MB Geometry pool per fighter/map (45x vanilla!)
+            } else if (size >= 0x400000u) {
+                expanded = std::min<uint32_t>(size * 2u, 32u * 1024u * 1024u);
+            } else if (size >= 0x100000u) {
+                expanded = 8u * 1024u * 1024u; // 8 MB for permanent 1.88 MB pools
             }
         } else if (heap_idx == 3) {
-            // VRAM (_v.pak textures & vertex buffers): vanilla fighters are 17.8 MB; expand to 64 MB - 192 MB (out of 3 GB Vram heap).
-            if (size >= 0x400000u) {
-                const uint64_t scaled = static_cast<uint64_t>(size) * 3ull;
+            // VRAM (_v.pak textures & vertex buffers, 3,072 MB master heap):
+            // Only expand large Character/Map pools (>= 16 MB) to 64 MB - 128 MB; leave small UI/permanent pools untouched.
+            if (size >= 0x1000000u) {
+                const uint64_t scaled = static_cast<uint64_t>(size) * 2ull;
                 expanded = static_cast<uint32_t>(std::min<uint64_t>(
                     std::max<uint64_t>(scaled, 64ull * 1024ull * 1024ull),
-                    192ull * 1024ull * 1024ull));
-            } else {
-                expanded = std::max<uint32_t>(size * 2u, 4u * 1024u * 1024u);
+                    128ull * 1024ull * 1024ull));
             }
         } else if (heap_idx == 0) {
-            // Main RAM (_m.pak models/skeletons/animations): vanilla fighters are 6.7 MB (3.3 MB supports); expand to 32 MB - 96 MB.
-            if (size >= 0x100000u) {
-                const uint64_t scaled = static_cast<uint64_t>(size) * 4ull;
-                expanded = static_cast<uint32_t>(std::min<uint64_t>(
-                    std::max<uint64_t>(scaled, 32ull * 1024ull * 1024ull),
-                    96ull * 1024ull * 1024ull));
-            } else {
-                expanded = std::max<uint32_t>(size * 2u, 2u * 1024u * 1024u);
+            // Main RAM (_m.pak models/skeletons) ONLY has a 240 MB (0x0f000000) master heap!
+            // NEVER expand small permanent/UI pools (< 3 MB). Only expand Character/Map pools (>= 3 MB) to 12 MB
+            // so total Battle Main usage stays ~126 MB / 240 MB (>110 MB free!).
+            if (size >= 0x300000u && size < 0xC00000u) {
+                expanded = 12u * 1024u * 1024u;
             }
         }
         if (expanded != size) {
@@ -163,8 +159,8 @@ inline void __attribute__((sysv_abi)) DynamicPacketInitHook(void* app, void* cfg
         auto* vid_size = reinterpret_cast<uint32_t*>(reinterpret_cast<uintptr_t>(cfg) + 0x48);
         const uint32_t orig_pkt = *pkt_size;
         const uint32_t orig_vid = *vid_size;
-        if (orig_pkt > 0 && orig_pkt < 0x2000000u) *pkt_size = 0x2000000u; // 6 MB -> 32 MB (x3)
-        if (orig_vid > 0 && orig_vid < 0x1000000u) *vid_size = 0x1000000u; // 256 KB -> 16 MB (x2)
+        if (orig_pkt > 0 && orig_pkt < 0x1000000u) *pkt_size = 0x1000000u; // 6 MB -> 16 MB (x3 = 48 MB)
+        if (orig_vid > 0 && orig_vid < 0x800000u)  *vid_size = 0x800000u;  // 256 KB -> 8 MB (x2 = 16 MB)
         std::printf("JSTARS_MEM_EXPAND dynamic_packet pkt=0x%x->0x%x vid=0x%x->0x%x\n",
                     orig_pkt, *pkt_size, orig_vid, *vid_size);
         std::fflush(stdout);
@@ -185,16 +181,16 @@ inline void __attribute__((sysv_abi)) AllocSlotBlockHook(
             } else if (mem_type == 1 && size >= 0x800000u) {
                 expanded = std::max<uint32_t>(size, 48u * 1024u * 1024u); // Textures (_v.pak): 16 MB -> 48 MB (inside 64 MB SubHeap)
             } else if (mem_type == 0 && size >= 0x100000u) {
-                expanded = std::max<uint32_t>(size, 24u * 1024u * 1024u); // Metadata (_m.pak): 5.7/1.4 MB -> 24 MB (inside 32 MB SubHeap)
+                expanded = std::max<uint32_t>(size, 9u * 1024u * 1024u);  // Metadata (_m.pak): 5.7/1.4 MB -> 9 MB (inside 12 MB SubHeap)
             }
         } else if (pool_id == 15) {
             // Battle Map / Stage pool
             if (mem_type == 2 && size >= 0x80000u) {
                 expanded = std::min<uint32_t>(size * 6u, 20u * 1024u * 1024u);
             } else if (mem_type == 1 && size >= 0x800000u) {
-                expanded = std::min<uint32_t>(size * 2u, 80u * 1024u * 1024u);
+                expanded = std::min<uint32_t>(size * 2u, 64u * 1024u * 1024u);
             } else if (mem_type == 0 && size >= 0x100000u) {
-                expanded = std::min<uint32_t>(size * 3u, 24u * 1024u * 1024u);
+                expanded = std::min<uint32_t>(size, 9u * 1024u * 1024u);
             }
         }
         if (expanded != size) {
