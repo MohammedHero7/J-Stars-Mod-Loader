@@ -1,0 +1,1345 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.IO.Compression;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Text.Json;
+
+namespace JStarsModLoader.Core;
+
+public sealed class ModManager
+{
+    private static readonly JsonSerializerOptions JsonOpts = new()
+    {
+        WriteIndented = true,
+        PropertyNameCaseInsensitive = true,
+    };
+
+    private static readonly string[] AutoLogoNames =
+    {
+        "logo.png", "logo.jpg", "logo.jpeg", "logo.bmp",
+        "icon.png", "icon.jpg", "icon.jpeg", "icon.bmp",
+    };
+
+    private static readonly string[] AutoBannerNames =
+    {
+        "banner.png", "banner.jpg", "banner.jpeg", "banner.bmp",
+        "preview.png", "preview.jpg", "preview.jpeg", "preview.bmp",
+        "cover.png", "cover.jpg", "cover.jpeg",
+        "thumbnail.png", "thumbnail.jpg", "thumbnail.jpeg",
+    };
+
+    private static readonly HashSet<string> IgnoredModFiles = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "mod.json",
+        "manifest.json",
+        "readme.txt",
+        "readme.md",
+        "license.txt",
+        "license",
+        "logo.png", "logo.jpg", "logo.jpeg", "logo.bmp",
+        "icon.png", "icon.jpg", "icon.jpeg", "icon.bmp",
+        "banner.png", "banner.jpg", "banner.jpeg", "banner.bmp",
+        "preview.png", "preview.jpg", "preview.jpeg", "preview.bmp",
+        "thumbnail.png", "thumbnail.jpg", "thumbnail.jpeg",
+        "cover.png", "cover.jpg", "cover.jpeg",
+        "desktop.ini",
+        "thumbs.db",
+        ".ds_store",
+    };
+
+    public string RootDir { get; }
+    public string ModsDir => Path.Combine(RootDir, "mods");
+    public string BackupsDir => Path.Combine(RootDir, "backups");
+    public string TocBackupDir => Path.Combine(BackupsDir, "toc");
+    public string LooseBackupDir => Path.Combine(BackupsDir, "loose");
+    public string RuntimeBackupDir => Path.Combine(BackupsDir, "runtime");
+    public string ModdedRuntimeSource => Path.Combine(RootDir, "runtime", "jstars_runtime_modded.exe");
+    public string ConfigPath => Path.Combine(RootDir, "config.json");
+    public string DeployStatePath => Path.Combine(RootDir, "deploy-state.json");
+
+    public LoaderConfig Config { get; private set; } = new();
+    public DeployState State { get; private set; } = new();
+    public GameAssetIndex AssetIndex { get; private set; } = new();
+    public GameValidationResult? LastValidation { get; private set; }
+    public List<ModEntry> Mods { get; } = new();
+    public List<ModConflict> Conflicts { get; } = new();
+
+    public event Action<string>? Log;
+
+    public ModManager(string rootDir)
+    {
+        RootDir = Path.GetFullPath(rootDir);
+        Directory.CreateDirectory(ModsDir);
+        Directory.CreateDirectory(TocBackupDir);
+        Directory.CreateDirectory(LooseBackupDir);
+    }
+
+    private void Emit(string msg) => Log?.Invoke($"[{DateTime.Now:HH:mm:ss}] {msg}");
+
+    public void Initialize()
+    {
+        LoadConfig();
+        LoadDeployState();
+
+        bool configChanged = false;
+        if (string.IsNullOrWhiteSpace(Config.GameFolder) || !Directory.Exists(Config.GameFolder))
+        {
+            string? detected = GameSpec.AutoDetectGameFolder(RootDir);
+            if (!string.IsNullOrWhiteSpace(detected))
+            {
+                Config.GameFolder = detected;
+                configChanged = true;
+                Emit($"Auto-detected game folder: {detected}");
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(Config.LauncherExe) || !File.Exists(Config.LauncherExe))
+        {
+            string? launcher = GameSpec.AutoDetectLauncherExe(RootDir, Config.GameFolder);
+            if (!string.IsNullOrWhiteSpace(launcher))
+            {
+                Config.LauncherExe = launcher;
+                configChanged = true;
+                Emit($"Auto-detected J-Project Re:+ launcher: {launcher}");
+            }
+        }
+
+        EnsureActiveProfile();
+        if (configChanged) SaveConfig();
+
+        RefreshAll();
+    }
+
+    public void LoadConfig()
+    {
+        if (File.Exists(ConfigPath))
+        {
+            try
+            {
+                var loaded = JsonSerializer.Deserialize<LoaderConfig>(File.ReadAllText(ConfigPath), JsonOpts);
+                if (loaded != null) Config = loaded;
+            }
+            catch (Exception ex)
+            {
+                Emit($"Warning: Could not parse config.json ({ex.Message}); using defaults.");
+                Config = new LoaderConfig();
+            }
+        }
+        EnsureActiveProfile();
+    }
+
+    public void SaveConfig()
+    {
+        SyncModsToActiveProfile();
+        WriteJsonAtomic(ConfigPath, Config);
+    }
+
+    public void LoadDeployState()
+    {
+        if (File.Exists(DeployStatePath))
+        {
+            try
+            {
+                var loaded = JsonSerializer.Deserialize<DeployState>(File.ReadAllText(DeployStatePath), JsonOpts);
+                if (loaded != null) State = loaded;
+            }
+            catch
+            {
+                State = new DeployState();
+            }
+        }
+    }
+
+    private void SaveDeployState() => WriteJsonAtomic(DeployStatePath, State);
+
+    public ModProfile GetActiveProfile()
+    {
+        EnsureActiveProfile();
+        return Config.Profiles.First(p => string.Equals(p.Name, Config.ActiveProfile, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private void EnsureActiveProfile()
+    {
+        if (Config.Profiles.Count == 0)
+        {
+            Config.Profiles.Add(new ModProfile { Name = "Default" });
+        }
+        if (string.IsNullOrWhiteSpace(Config.ActiveProfile) ||
+            !Config.Profiles.Any(p => string.Equals(p.Name, Config.ActiveProfile, StringComparison.OrdinalIgnoreCase)))
+        {
+            Config.ActiveProfile = Config.Profiles[0].Name;
+        }
+    }
+
+    public void SwitchProfile(string profileName)
+    {
+        SyncModsToActiveProfile();
+        var target = Config.Profiles.FirstOrDefault(p => string.Equals(p.Name, profileName, StringComparison.OrdinalIgnoreCase));
+        if (target == null) return;
+        Config.ActiveProfile = target.Name;
+        ApplyActiveProfileToMods();
+        RecalculateConflicts();
+        SaveConfig();
+        Emit($"Switched to profile '{target.Name}'.");
+    }
+
+    public ModProfile CreateProfile(string name, bool copyCurrent)
+    {
+        string trimmed = name.Trim();
+        if (string.IsNullOrWhiteSpace(trimmed)) throw new ArgumentException("Profile name cannot be empty.");
+        if (Config.Profiles.Any(p => string.Equals(p.Name, trimmed, StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidOperationException($"Profile '{trimmed}' already exists.");
+
+        SyncModsToActiveProfile();
+        var current = GetActiveProfile();
+        var created = new ModProfile
+        {
+            Name = trimmed,
+            Order = copyCurrent ? new List<string>(current.Order) : Mods.Select(m => m.FolderName).ToList(),
+            Enabled = copyCurrent ? new List<string>(current.Enabled) : new List<string>(),
+        };
+        Config.Profiles.Add(created);
+        Config.ActiveProfile = created.Name;
+        ApplyActiveProfileToMods();
+        RecalculateConflicts();
+        SaveConfig();
+        Emit($"Created profile '{created.Name}'.");
+        return created;
+    }
+
+    public void DeleteProfile(string name)
+    {
+        if (Config.Profiles.Count <= 1)
+            throw new InvalidOperationException("Cannot delete the last remaining profile.");
+        int idx = Config.Profiles.FindIndex(p => string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase));
+        if (idx < 0) return;
+        Config.Profiles.RemoveAt(idx);
+        Config.ActiveProfile = Config.Profiles[0].Name;
+        ApplyActiveProfileToMods();
+        RecalculateConflicts();
+        SaveConfig();
+        Emit($"Deleted profile '{name}'.");
+    }
+
+    public void SetGameFolder(string folder)
+    {
+        Config.GameFolder = folder.Trim();
+        if (string.IsNullOrWhiteSpace(Config.LauncherExe) || !File.Exists(Config.LauncherExe))
+        {
+            Config.LauncherExe = GameSpec.AutoDetectLauncherExe(RootDir, Config.GameFolder) ?? Config.LauncherExe;
+        }
+        SaveConfig();
+        RefreshAll();
+    }
+
+    public void RefreshAll()
+    {
+        LastValidation = GameSpec.ValidateGameFolder(Config.GameFolder);
+        if (!string.IsNullOrWhiteSpace(Config.GameFolder) && Directory.Exists(GameSpec.GetDataPs4Dir(Config.GameFolder)))
+        {
+            var sw = Stopwatch.StartNew();
+            AssetIndex = GameAssetIndex.Load(Config.GameFolder, TocBackupDir);
+            sw.Stop();
+            Emit($"Indexed {AssetIndex.TotalCount:N0} CPK assets across {AssetIndex.Headers.Count} archives in {sw.ElapsedMilliseconds} ms.");
+        }
+        else
+        {
+            AssetIndex = new GameAssetIndex();
+        }
+
+        ScanMods();
+    }
+
+    public void ScanMods()
+    {
+        Directory.CreateDirectory(ModsDir);
+        var discovered = new List<ModEntry>();
+
+        foreach (var dir in Directory.GetDirectories(ModsDir).OrderBy(d => Path.GetFileName(d), StringComparer.OrdinalIgnoreCase))
+        {
+            string folderName = Path.GetFileName(dir);
+            if (folderName.StartsWith(".")) continue;
+            discovered.Add(ReadModFolder(dir));
+        }
+
+        Mods.Clear();
+        Mods.AddRange(discovered);
+        ApplyActiveProfileToMods();
+        RecalculateConflicts();
+    }
+
+    private ModEntry ReadModFolder(string dirPath)
+    {
+        string folderName = Path.GetFileName(dirPath);
+        ModManifest manifest = new()
+        {
+            Id = SanitizeId(folderName),
+            Name = folderName,
+            Version = "1.0.0",
+            Author = "Unknown",
+            Category = "Other",
+            Description = "",
+        };
+
+        string manifestPath = Path.Combine(dirPath, "mod.json");
+        if (File.Exists(manifestPath))
+        {
+            try
+            {
+                var parsed = JsonSerializer.Deserialize<ModManifest>(File.ReadAllText(manifestPath), JsonOpts);
+                if (parsed != null)
+                {
+                    if (string.IsNullOrWhiteSpace(parsed.Id)) parsed.Id = SanitizeId(folderName);
+                    if (string.IsNullOrWhiteSpace(parsed.Name)) parsed.Name = folderName;
+                    manifest = parsed;
+                }
+            }
+            catch (Exception ex)
+            {
+                Emit($"Warning: Invalid mod.json in '{folderName}': {ex.Message}");
+            }
+        }
+
+        string? resolvedLogoPath = ResolveModMediaPath(dirPath, manifest.Logo, AutoLogoNames);
+        string? resolvedBannerPath = ResolveModMediaPath(dirPath, !string.IsNullOrWhiteSpace(manifest.Banner) ? manifest.Banner : manifest.Image, AutoBannerNames);
+
+        var explicitMediaRels = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var mrel in new[] { manifest.Logo, manifest.Banner, manifest.Image })
+        {
+            if (!string.IsNullOrWhiteSpace(mrel))
+                explicitMediaRels.Add(mrel.Replace('\\', '/').TrimStart('/'));
+        }
+
+        var mappings = new List<ModFileMapping>();
+        foreach (var file in Directory.GetFiles(dirPath, "*", SearchOption.AllDirectories))
+        {
+            string rel = Path.GetRelativePath(dirPath, file).Replace('\\', '/');
+            string fileName = Path.GetFileName(file);
+            if (IgnoredModFiles.Contains(fileName) && !rel.Contains('/')) continue;
+            if (fileName.Equals("mod.json", StringComparison.OrdinalIgnoreCase) && !rel.Contains('/')) continue;
+            if (explicitMediaRels.Contains(rel)) continue;
+
+            var resolved = AssetIndex.ResolveModFile(rel);
+            long modLen = new FileInfo(file).Length;
+            long origLen = resolved.CpkEntry?.FileSize ?? 0;
+            if (resolved.Kind == AssetTargetKind.VanillaLooseFile && !string.IsNullOrWhiteSpace(Config.GameFolder))
+            {
+                string origLoose = Path.Combine(GameSpec.GetDataPs4Dir(Config.GameFolder), resolved.CanonicalRelativePath.Replace('/', Path.DirectorySeparatorChar));
+                if (File.Exists(origLoose)) origLen = new FileInfo(origLoose).Length;
+            }
+
+            mappings.Add(new ModFileMapping
+            {
+                SourceFullPath = file,
+                SourceRelativePath = rel,
+                TargetRelativePath = resolved.CanonicalRelativePath,
+                TargetKind = resolved.Kind,
+                TargetCpk = resolved.CpkEntry?.CpkShortName ?? (resolved.Kind == AssetTargetKind.VanillaLooseFile ? "loose" : "custom"),
+                ModFileSize = modLen,
+                OriginalFileSize = origLen,
+                AutoMatched = resolved.AutoMatchedByFileName,
+            });
+        }
+
+        // Auto-infer category if left as default
+        if (string.Equals(manifest.Category, "Other", StringComparison.OrdinalIgnoreCase) && mappings.Count > 0)
+        {
+            var topTarget = mappings.GroupBy(m => m.TargetCpk).OrderByDescending(g => g.Count()).First().Key;
+            manifest.Category = topTarget switch
+            {
+                "character" => "Character",
+                "map" => "Stage",
+                "sound" => "Audio",
+                "battle" or "progress" or "game" => "UI / Visual",
+                "loose" => "Movie / Loose",
+                _ => "Other",
+            };
+        }
+
+        var entry = new ModEntry
+        {
+            FolderName = folderName,
+            FolderPath = dirPath,
+            Manifest = manifest,
+            Files = mappings,
+        };
+        entry.ReloadMedia(resolvedLogoPath, resolvedBannerPath);
+        return entry;
+    }
+
+    private static string? ResolveModMediaPath(string dirPath, string? manifestField, string[] autoNames)
+    {
+        if (!string.IsNullOrWhiteSpace(manifestField))
+        {
+            string explicitPath = Path.Combine(dirPath, manifestField.Replace('/', Path.DirectorySeparatorChar));
+            if (File.Exists(explicitPath)) return explicitPath;
+        }
+        foreach (var candidate in autoNames)
+        {
+            string p = Path.Combine(dirPath, candidate);
+            if (File.Exists(p)) return p;
+        }
+        return null;
+    }
+
+    public void SetModLogo(ModEntry mod, string sourceImagePath)
+    {
+        string destPath = CopyModMediaFile(mod.FolderPath, sourceImagePath, "logo", AutoLogoNames);
+        mod.Manifest.Logo = Path.GetFileName(destPath);
+        SaveModManifest(mod);
+        mod.ReloadMedia(destPath, mod.BannerPath);
+        Emit($"Updated logo for '{mod.Name}' ({mod.Manifest.Logo}).");
+    }
+
+    public void ClearModLogo(ModEntry mod)
+    {
+        DeleteModMediaFile(mod.FolderPath, mod.LogoPath, AutoLogoNames);
+        mod.Manifest.Logo = "";
+        SaveModManifest(mod);
+        mod.ReloadMedia(null, mod.BannerPath);
+        Emit($"Removed logo for '{mod.Name}'.");
+    }
+
+    public void SetModBanner(ModEntry mod, string sourceImagePath)
+    {
+        string destPath = CopyModMediaFile(mod.FolderPath, sourceImagePath, "banner", AutoBannerNames);
+        mod.Manifest.Banner = Path.GetFileName(destPath);
+        mod.Manifest.Image = "";
+        SaveModManifest(mod);
+        mod.ReloadMedia(mod.LogoPath, destPath);
+        Emit($"Updated banner for '{mod.Name}' ({mod.Manifest.Banner}).");
+    }
+
+    public void ClearModBanner(ModEntry mod)
+    {
+        DeleteModMediaFile(mod.FolderPath, mod.BannerPath, AutoBannerNames);
+        mod.Manifest.Banner = "";
+        mod.Manifest.Image = "";
+        SaveModManifest(mod);
+        mod.ReloadMedia(mod.LogoPath, null);
+        Emit($"Removed banner for '{mod.Name}'.");
+    }
+
+    private static string CopyModMediaFile(string modFolder, string sourceImagePath, string baseName, string[] cleanupNames)
+    {
+        if (!File.Exists(sourceImagePath))
+            throw new FileNotFoundException("Selected image file does not exist.", sourceImagePath);
+
+        string srcFull = Path.GetFullPath(sourceImagePath);
+        foreach (var old in cleanupNames)
+        {
+            string oldPath = Path.Combine(modFolder, old);
+            if (File.Exists(oldPath) && !string.Equals(Path.GetFullPath(oldPath), srcFull, StringComparison.OrdinalIgnoreCase))
+            {
+                try { File.Delete(oldPath); } catch { }
+            }
+        }
+
+        string ext = Path.GetExtension(sourceImagePath).ToLowerInvariant();
+        if (ext is not (".png" or ".jpg" or ".jpeg" or ".bmp")) ext = ".png";
+        string destPath = Path.Combine(modFolder, baseName + ext);
+
+        if (!string.Equals(srcFull, Path.GetFullPath(destPath), StringComparison.OrdinalIgnoreCase))
+            File.Copy(sourceImagePath, destPath, overwrite: true);
+
+        return destPath;
+    }
+
+    private static void DeleteModMediaFile(string modFolder, string? currentPath, string[] cleanupNames)
+    {
+        if (!string.IsNullOrWhiteSpace(currentPath) &&
+            currentPath.StartsWith(modFolder, StringComparison.OrdinalIgnoreCase) &&
+            File.Exists(currentPath))
+        {
+            try { File.Delete(currentPath); } catch { }
+        }
+        foreach (var old in cleanupNames)
+        {
+            string p = Path.Combine(modFolder, old);
+            if (File.Exists(p)) { try { File.Delete(p); } catch { } }
+        }
+    }
+
+    private void ApplyActiveProfileToMods()
+    {
+        var profile = GetActiveProfile();
+        var orderMap = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < profile.Order.Count; i++)
+            orderMap[profile.Order[i]] = i;
+
+        var enabledSet = new HashSet<string>(profile.Enabled, StringComparer.OrdinalIgnoreCase);
+
+        Mods.Sort((a, b) =>
+        {
+            bool hasA = orderMap.TryGetValue(a.FolderName, out int ia);
+            bool hasB = orderMap.TryGetValue(b.FolderName, out int ib);
+            if (hasA && hasB) return ia.CompareTo(ib);
+            if (hasA) return -1;
+            if (hasB) return 1;
+            return string.Compare(a.FolderName, b.FolderName, StringComparison.OrdinalIgnoreCase);
+        });
+
+        for (int i = 0; i < Mods.Count; i++)
+        {
+            Mods[i].Priority = i + 1;
+            Mods[i].IsEnabled = enabledSet.Contains(Mods[i].FolderName);
+        }
+    }
+
+    public void SyncModsToActiveProfile()
+    {
+        var profile = GetActiveProfile();
+        profile.Order = Mods.Select(m => m.FolderName).ToList();
+        profile.Enabled = Mods.Where(m => m.IsEnabled).Select(m => m.FolderName).ToList();
+    }
+
+    public void MoveMod(ModEntry mod, int delta)
+    {
+        int idx = Mods.IndexOf(mod);
+        if (idx < 0) return;
+        int next = idx + delta;
+        if (next < 0 || next >= Mods.Count) return;
+
+        Mods.RemoveAt(idx);
+        Mods.Insert(next, mod);
+        for (int i = 0; i < Mods.Count; i++) Mods[i].Priority = i + 1;
+        RecalculateConflicts();
+        SaveConfig();
+    }
+
+    public void RecalculateConflicts()
+    {
+        Conflicts.Clear();
+        foreach (var m in Mods)
+        {
+            m.ConflictCount = 0;
+            m.ConflictSummary = "";
+        }
+
+        // Priority #1 (index 0) is HIGHEST priority and wins conflicts.
+        // Add-on Characters & Add-on Maps load dynamically per slot and do not conflict with replacements.
+        var fileOwners = new Dictionary<string, List<(ModEntry Mod, string DisplayPath)>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var mod in Mods.Where(m => m.IsEnabled && !m.IsAddon))
+        {
+            foreach (var file in mod.Files)
+            {
+                if (!fileOwners.TryGetValue(file.NormalizedTargetKey, out var owners))
+                {
+                    owners = new List<(ModEntry, string)>();
+                    fileOwners[file.NormalizedTargetKey] = owners;
+                }
+                if (!owners.Any(o => ReferenceEquals(o.Mod, mod)))
+                    owners.Add((mod, file.TargetRelativePath));
+            }
+        }
+
+        var perModConflicts = new Dictionary<ModEntry, List<string>>();
+        foreach (var kvp in fileOwners)
+        {
+            if (kvp.Value.Count <= 1) continue;
+            var winner = kvp.Value[0].Mod;
+            string displayPath = kvp.Value[0].DisplayPath;
+            var names = kvp.Value.Select(o => o.Mod.Name).ToList();
+
+            Conflicts.Add(new ModConflict
+            {
+                TargetRelativePath = displayPath,
+                WinningModName = winner.Name,
+                InvolvedModNames = names,
+            });
+
+            foreach (var (m, _) in kvp.Value)
+            {
+                if (!perModConflicts.TryGetValue(m, out var list))
+                {
+                    list = new List<string>();
+                    perModConflicts[m] = list;
+                }
+                string status = ReferenceEquals(m, winner)
+                    ? $"WINS: {displayPath}"
+                    : $"OVERRIDDEN by {winner.Name}: {displayPath}";
+                list.Add(status);
+            }
+        }
+
+        foreach (var kvp in perModConflicts)
+        {
+            kvp.Key.ConflictCount = kvp.Value.Count;
+            kvp.Key.ConflictSummary = string.Join(Environment.NewLine, kvp.Value);
+        }
+    }
+
+    public void SaveModManifest(ModEntry mod)
+    {
+        string path = Path.Combine(mod.FolderPath, "mod.json");
+        WriteJsonAtomic(path, mod.Manifest);
+        Emit($"Saved mod.json for '{mod.Name}'.");
+    }
+
+    public ModEntry CreateBlankMod(string name, string author, string category, string description,
+                                   string modType = "replacement", int baseCharId = 0, int baseMapId = 0)
+    {
+        string folderName = UniqueModFolderName(name);
+        string destDir = Path.Combine(ModsDir, folderName);
+        Directory.CreateDirectory(destDir);
+
+        var manifest = new ModManifest
+        {
+            Id = SanitizeId(folderName),
+            Name = name.Trim(),
+            Version = "1.0.0",
+            Author = string.IsNullOrWhiteSpace(author) ? "Unknown" : author.Trim(),
+            Category = modType == "character" ? "Character" : modType == "map" ? "Stage" : (string.IsNullOrWhiteSpace(category) ? "Other" : category.Trim()),
+            Description = description?.Trim() ?? "",
+            ModType = modType,
+            BaseCharacterId = baseCharId,
+            BaseMapId = baseMapId,
+        };
+        WriteJsonAtomic(Path.Combine(destDir, "mod.json"), manifest);
+        ScanMods();
+        var entry = Mods.First(m => string.Equals(m.FolderName, folderName, StringComparison.OrdinalIgnoreCase));
+        Emit($"Created mod template '{entry.Name}' ({modType}) at {entry.FolderPath}.");
+        return entry;
+    }
+
+    public ModEntry CreateModFromCpkAsset(CpkFileEntry asset, string? customModName = null)
+    {
+        string modName = string.IsNullOrWhiteSpace(customModName)
+            ? $"Mod - {Path.GetFileNameWithoutExtension(asset.FileName)}"
+            : customModName.Trim();
+        string folderName = UniqueModFolderName(modName);
+        string destDir = Path.Combine(ModsDir, folderName);
+        Directory.CreateDirectory(destDir);
+
+        string outAssetPath = Path.Combine(destDir, asset.RelativePath.Replace('/', Path.DirectorySeparatorChar));
+        CpkArchive.ExtractEntry(asset, outAssetPath);
+
+        var manifest = new ModManifest
+        {
+            Id = SanitizeId(folderName),
+            Name = modName,
+            Version = "1.0.0",
+            Author = Environment.UserName,
+            Category = asset.CpkShortName switch
+            {
+                "character" => "Character",
+                "map" => "Stage",
+                "sound" => "Audio",
+                _ => "UI / Visual",
+            },
+            Description = $"Extracted from {asset.CpkFileName} ({asset.RelativePath}) ready for editing.",
+        };
+        WriteJsonAtomic(Path.Combine(destDir, "mod.json"), manifest);
+        ScanMods();
+        var entry = Mods.First(m => string.Equals(m.FolderName, folderName, StringComparison.OrdinalIgnoreCase));
+        Emit($"Created editable mod '{entry.Name}' from {asset.RelativePath}.");
+        return entry;
+    }
+
+    public ModEntry InstallFromPath(string sourcePath)
+    {
+        if (Directory.Exists(sourcePath))
+        {
+            return InstallFromDirectory(sourcePath);
+        }
+        if (!File.Exists(sourcePath))
+            throw new FileNotFoundException("Selected path does not exist.", sourcePath);
+
+        string ext = Path.GetExtension(sourcePath).ToLowerInvariant();
+        if (ext == ".zip")
+            return InstallFromZip(sourcePath);
+        if (ext == ".cpk")
+            return InstallFromCpkFile(sourcePath);
+
+        // Standalone asset file (.pak, .acb, .awb, .mp4, .png, etc.)
+        return InstallSingleAssetFile(sourcePath);
+    }
+
+    private ModEntry InstallFromDirectory(string sourceDir)
+    {
+        string baseName = Path.GetFileName(sourceDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+        string folderName = UniqueModFolderName(baseName);
+        string destDir = Path.Combine(ModsDir, folderName);
+
+        // Unwrap single nested folder if it doesn't look like a game directory (e.g., "data", "PS4", "character", etc.)
+        string effectiveSource = UnwrapSingleRootFolder(sourceDir);
+        CopyDirectoryRecursive(effectiveSource, destDir);
+
+        EnsureModManifest(destDir, baseName);
+        ScanMods();
+        var entry = Mods.First(m => string.Equals(m.FolderName, folderName, StringComparison.OrdinalIgnoreCase));
+        entry.IsEnabled = true;
+        RecalculateConflicts();
+        SaveConfig();
+        Emit($"Installed folder mod '{entry.Name}' ({entry.FileCount} files).");
+        return entry;
+    }
+
+    private ModEntry InstallFromZip(string zipPath)
+    {
+        string baseName = Path.GetFileNameWithoutExtension(zipPath);
+        string tempDir = Path.Combine(Path.GetTempPath(), "jstars_mod_import_" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            ZipFile.ExtractToDirectory(zipPath, tempDir, overwriteFiles: true);
+            string effectiveSource = UnwrapSingleRootFolder(tempDir);
+            string folderName = UniqueModFolderName(baseName);
+            string destDir = Path.Combine(ModsDir, folderName);
+            CopyDirectoryRecursive(effectiveSource, destDir);
+
+            EnsureModManifest(destDir, baseName);
+            ScanMods();
+            var entry = Mods.First(m => string.Equals(m.FolderName, folderName, StringComparison.OrdinalIgnoreCase));
+            entry.IsEnabled = true;
+            RecalculateConflicts();
+            SaveConfig();
+            Emit($"Installed ZIP mod '{entry.Name}' ({entry.FileCount} files).");
+            return entry;
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                try { Directory.Delete(tempDir, true); } catch { }
+            }
+        }
+    }
+
+    private ModEntry InstallFromCpkFile(string cpkPath)
+    {
+        string baseName = Path.GetFileNameWithoutExtension(cpkPath);
+        var toc = CpkArchive.ParseToc(cpkPath);
+        string folderName = UniqueModFolderName(baseName);
+        string destDir = Path.Combine(ModsDir, folderName);
+        Directory.CreateDirectory(destDir);
+
+        int count = 0;
+        foreach (var entry in toc.Entries)
+        {
+            if (entry.FileSize == 0) continue;
+            string outPath = Path.Combine(destDir, entry.RelativePath.Replace('/', Path.DirectorySeparatorChar));
+            CpkArchive.ExtractEntry(entry, outPath);
+            count++;
+        }
+
+        WriteJsonAtomic(Path.Combine(destDir, "mod.json"), new ModManifest
+        {
+            Id = SanitizeId(folderName),
+            Name = baseName,
+            Version = "1.0.0",
+            Author = "Imported CPK",
+            Category = "Other",
+            Description = $"Extracted {count} file(s) from {Path.GetFileName(cpkPath)}.",
+        });
+
+        ScanMods();
+        var mod = Mods.First(m => string.Equals(m.FolderName, folderName, StringComparison.OrdinalIgnoreCase));
+        mod.IsEnabled = true;
+        RecalculateConflicts();
+        SaveConfig();
+        Emit($"Imported CPK archive '{mod.Name}' ({count} files extracted).");
+        return mod;
+    }
+
+    private ModEntry InstallSingleAssetFile(string filePath)
+    {
+        string fileName = Path.GetFileName(filePath);
+        string baseName = Path.GetFileNameWithoutExtension(filePath);
+        var resolved = AssetIndex.ResolveModFile(fileName);
+
+        string folderName = UniqueModFolderName(baseName);
+        string destDir = Path.Combine(ModsDir, folderName);
+        string relTarget = resolved.CanonicalRelativePath.Replace('/', Path.DirectorySeparatorChar);
+        string destFile = Path.Combine(destDir, relTarget);
+        Directory.CreateDirectory(Path.GetDirectoryName(destFile)!);
+        File.Copy(filePath, destFile, overwrite: true);
+
+        WriteJsonAtomic(Path.Combine(destDir, "mod.json"), new ModManifest
+        {
+            Id = SanitizeId(folderName),
+            Name = baseName,
+            Version = "1.0.0",
+            Author = "Local File",
+            Category = "Other",
+            Description = resolved.AutoMatchedByFileName
+                ? $"Auto-matched '{fileName}' -> {resolved.CanonicalRelativePath}"
+                : $"Single-file mod for {resolved.CanonicalRelativePath}",
+        });
+
+        ScanMods();
+        var mod = Mods.First(m => string.Equals(m.FolderName, folderName, StringComparison.OrdinalIgnoreCase));
+        mod.IsEnabled = true;
+        RecalculateConflicts();
+        SaveConfig();
+        Emit($"Installed single-file mod '{mod.Name}' -> {resolved.CanonicalRelativePath}.");
+        return mod;
+    }
+
+    public void DeleteMod(ModEntry mod)
+    {
+        if (Directory.Exists(mod.FolderPath))
+        {
+            Directory.Delete(mod.FolderPath, recursive: true);
+        }
+        Mods.Remove(mod);
+        for (int i = 0; i < Mods.Count; i++) Mods[i].Priority = i + 1;
+        RecalculateConflicts();
+        SaveConfig();
+        Emit($"Deleted mod '{mod.Name}'.");
+    }
+
+    public static bool IsGameRuntimeRunning()
+    {
+        return Process.GetProcessesByName("jstars_runtime").Length > 0;
+    }
+
+    /// <summary>
+    /// Ensures permanent, verified backups of all 7 vanilla CPK TOC chunks exist before any modification.
+    /// </summary>
+    public void EnsureVanillaTocBackups(string gameFolder)
+    {
+        Directory.CreateDirectory(TocBackupDir);
+        string dataPs4 = GameSpec.GetDataPs4Dir(gameFolder);
+
+        foreach (var spec in GameSpec.Cpks)
+        {
+            string backupPath = Path.Combine(TocBackupDir, spec.FileName + ".toc.bak");
+            string metaPath = Path.Combine(TocBackupDir, spec.FileName + ".toc.json");
+            if (File.Exists(backupPath) && File.Exists(metaPath))
+                continue;
+
+            string cpkPath = Path.Combine(dataPs4, spec.FileName);
+            if (!File.Exists(cpkPath)) continue;
+
+            var hdr = CpkArchive.ReadHeader(cpkPath);
+            if (hdr.FileLength != spec.ExpectedSize || hdr.Files != spec.ExpectedFileCount)
+            {
+                Emit($"Warning: {spec.FileName} differs from expected vanilla size/count ({hdr.FileLength:N0} B / {hdr.Files} files). Backing up current TOC.");
+            }
+
+            byte[] rawToc = CpkArchive.ReadRawTocChunk(cpkPath, hdr);
+            File.WriteAllBytes(backupPath, rawToc);
+
+            var meta = new CpkDeployRecord
+            {
+                TocOffset = hdr.TocOffset,
+                TocSize = hdr.TocSize,
+                ExpectedCpkSize = hdr.FileLength,
+                VanillaTocSha256 = GameSpec.ComputeSha256(rawToc),
+            };
+            WriteJsonAtomic(metaPath, meta);
+            Emit($"Backed up vanilla TOC for {spec.FileName} ({rawToc.Length:N0} B, SHA-256 {meta.VanillaTocSha256[..12]}...).");
+        }
+    }
+
+    public DeployReport Deploy()
+    {
+        var messages = new List<string>();
+        if (IsGameRuntimeRunning())
+        {
+            string err = "jstars_runtime.exe is currently running! Close the game before deploying mods.";
+            Emit("ERROR: " + err);
+            return new DeployReport(false, 0, 0, 0, 0, new List<string> { err });
+        }
+
+        var validation = GameSpec.ValidateGameFolder(Config.GameFolder);
+        LastValidation = validation;
+        if (!validation.IsValid)
+        {
+            foreach (var e in validation.Errors) Emit("ERROR: " + e);
+            return new DeployReport(false, 0, 0, 0, 0, validation.Errors);
+        }
+
+        string gameFolder = Config.GameFolder;
+        string dataPs4 = GameSpec.GetDataPs4Dir(gameFolder);
+
+        // Step 1: Backup vanilla TOCs (only happens once, never overwrites existing vanilla backups)
+        EnsureVanillaTocBackups(gameFolder);
+
+        // Step 2: Cleanly restore previous deployment first so disabled/removed mods leave zero residue
+        if (State.Deployed)
+        {
+            RestoreVanillaInternal(quiet: true);
+        }
+
+        // Step 3: Split enabled mods into static replacements vs dynamic Add-on Characters & Add-on Maps
+        var enabledMods = Mods.Where(m => m.IsEnabled).ToList();
+        var replacementMods = enabledMods.Where(m => !m.IsAddon).ToList();
+        var addonChars = enabledMods.Where(m => m.IsAddonCharacter).ToList();
+        var addonMaps = enabledMods.Where(m => m.IsAddonMap).ToList();
+
+        var winningFiles = new Dictionary<string, (ModEntry Mod, ModFileMapping File)>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var mod in replacementMods)
+        {
+            foreach (var file in mod.Files)
+            {
+                if (!winningFiles.ContainsKey(file.NormalizedTargetKey))
+                {
+                    winningFiles[file.NormalizedTargetKey] = (mod, file);
+                }
+            }
+        }
+
+        // Group CPK masks per archive
+        var masksByCpk = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var spec in GameSpec.Cpks)
+            masksByCpk[spec.FileName] = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var (_, (_, file)) in winningFiles)
+        {
+            if (file.TargetKind == AssetTargetKind.CpkRedirect &&
+                AssetIndex.TryResolveRelativePath(file.TargetRelativePath, out var cpkEntry) &&
+                cpkEntry != null)
+            {
+                masksByCpk[cpkEntry.CpkFileName].Add(cpkEntry.NormalizedKey);
+            }
+        }
+
+        var newState = new DeployState
+        {
+            Deployed = true,
+            DeployedAtUtc = DateTime.UtcNow.ToString("O"),
+            GameFolder = gameFolder,
+            ProfileName = Config.ActiveProfile,
+            DeployedMods = enabledMods.Select(m => m.FolderName).ToList(),
+        };
+
+        int totalMasked = 0;
+        int modifiedCpks = 0;
+
+        // Step 4: Apply TOC masks to each affected CPK (preserving exact file size & file count!)
+        foreach (var spec in GameSpec.Cpks)
+        {
+            var toMask = masksByCpk[spec.FileName];
+            if (toMask.Count == 0) continue;
+
+            string cpkPath = Path.Combine(dataPs4, spec.FileName);
+            string backupTocPath = Path.Combine(TocBackupDir, spec.FileName + ".toc.bak");
+            string metaPath = Path.Combine(TocBackupDir, spec.FileName + ".toc.json");
+
+            byte[] vanillaToc = File.ReadAllBytes(backupTocPath);
+            var meta = JsonSerializer.Deserialize<CpkDeployRecord>(File.ReadAllText(metaPath), JsonOpts)!;
+
+            byte[] maskedToc = CpkArchive.BuildMaskedTocChunk(vanillaToc, cpkPath, toMask, out int maskedCount);
+            CpkArchive.WriteTocChunkInPlace(cpkPath, meta.TocOffset, maskedToc, meta.ExpectedCpkSize);
+
+            // Verify post-write CPK TOC parses cleanly and still has exact file count
+            var verifyToc = CpkArchive.ParseToc(cpkPath);
+            if (verifyToc.Entries.Count != spec.ExpectedFileCount)
+                throw new InvalidDataException($"Post-write verification failed for {spec.FileName}: file count {verifyToc.Entries.Count} != {spec.ExpectedFileCount}.");
+
+            newState.ModifiedCpks[spec.FileName] = new CpkDeployRecord
+            {
+                TocOffset = meta.TocOffset,
+                TocSize = meta.TocSize,
+                ExpectedCpkSize = meta.ExpectedCpkSize,
+                VanillaTocSha256 = meta.VanillaTocSha256,
+                MaskedPaths = toMask.OrderBy(x => x).ToList(),
+            };
+
+            totalMasked += maskedCount;
+            modifiedCpks++;
+            string m = $"Masked {maskedCount} TOC entry(s) in {spec.FileName} (size={meta.ExpectedCpkSize:N0} B, count={spec.ExpectedFileCount} preserved).";
+            messages.Add(m);
+            Emit(m);
+        }
+
+        // Step 5: Deploy loose files to data/PS4/<TargetRelativePath>
+        int deployedFiles = 0;
+        foreach (var (_, (mod, file)) in winningFiles)
+        {
+            string relOs = file.TargetRelativePath.Replace('/', Path.DirectorySeparatorChar);
+            string destPath = Path.Combine(dataPs4, relOs);
+            Directory.CreateDirectory(Path.GetDirectoryName(destPath)!);
+
+            // If this replaces an existing vanilla loose file (e.g. mainmode.mp4), back it up once!
+            if (file.TargetKind == AssetTargetKind.VanillaLooseFile && File.Exists(destPath))
+            {
+                string looseBackupPath = Path.Combine(LooseBackupDir, relOs);
+                if (!File.Exists(looseBackupPath))
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(looseBackupPath)!);
+                    File.Copy(destPath, looseBackupPath, overwrite: false);
+                    Emit($"Backed up vanilla loose file: {file.TargetRelativePath}");
+                }
+                newState.BackedUpVanillaLooseFiles.Add(file.TargetRelativePath);
+            }
+
+            if (File.Exists(destPath))
+            {
+                File.SetAttributes(destPath, FileAttributes.Normal);
+                File.Delete(destPath);
+            }
+
+            DeploySingleFile(file.SourceFullPath, destPath, Config.UseHardlinks);
+            newState.DeployedLooseFiles.Add(file.TargetRelativePath);
+            deployedFiles++;
+        }
+
+        // Step 6: Generate custom-roster.json for dynamic Add-on Characters & Add-on Maps
+        string customRosterPath = Path.Combine(gameFolder, "custom-roster.json");
+        if (addonChars.Count > 0 || addonMaps.Count > 0)
+        {
+            var roster = new CustomRosterManifest { Version = 1 };
+            foreach (var c in addonChars)
+            {
+                var entry = new CustomRosterCharacter
+                {
+                    Id = c.Id,
+                    Name = c.Name,
+                    Author = c.Author,
+                    BaseCharacterId = c.Manifest.BaseCharacterId,
+                };
+                foreach (var f in c.Files)
+                    entry.Files[f.NormalizedTargetKey] = f.SourceFullPath.Replace('\\', '/');
+                roster.Characters.Add(entry);
+            }
+            foreach (var m in addonMaps)
+            {
+                var entry = new CustomRosterMap
+                {
+                    Id = m.Id,
+                    Name = m.Name,
+                    Author = m.Author,
+                    BaseMapId = m.Manifest.BaseMapId,
+                };
+                foreach (var f in m.Files)
+                    entry.Files[f.NormalizedTargetKey] = f.SourceFullPath.Replace('\\', '/');
+                roster.Maps.Add(entry);
+            }
+            WriteJsonAtomic(customRosterPath, roster);
+            string rm = $"Wrote custom-roster.json ({roster.Characters.Count} add-on character(s), {roster.Maps.Count} add-on map(s)).";
+            messages.Add(rm);
+            Emit(rm);
+
+            // Ensure Mod-Enabled Runtime is installed so in-game native menus load custom-roster.json
+            if (File.Exists(ModdedRuntimeSource) && !IsModdedRuntimeActive())
+            {
+                InstallModdedRuntime();
+                messages.Add("Activated Mod-Enabled jstars_runtime.exe for Add-on Characters & Maps.");
+            }
+        }
+        else if (File.Exists(customRosterPath))
+        {
+            File.Delete(customRosterPath);
+        }
+
+        if (enabledMods.Count == 0)
+        {
+            newState.Deployed = false;
+        }
+
+        State = newState;
+        SaveDeployState();
+        SaveConfig();
+
+        string summary = enabledMods.Count == 0
+            ? "No mods enabled — game is in clean vanilla state."
+            : $"Deployed {enabledMods.Count} mod(s) ({addonChars.Count} add-on char(s), {addonMaps.Count} add-on map(s), {deployedFiles} replacement file(s), {totalMasked} CPK mask(s)).";
+        messages.Add(summary);
+        Emit(summary);
+
+        return new DeployReport(true, enabledMods.Count, deployedFiles + addonChars.Count + addonMaps.Count, totalMasked, modifiedCpks, messages);
+    }
+
+    public bool HasModdedRuntimeBinary => File.Exists(ModdedRuntimeSource);
+
+    public bool IsModdedRuntimeActive()
+    {
+        if (!HasModdedRuntimeBinary || string.IsNullOrWhiteSpace(Config.LauncherExe)) return false;
+        string? launcherDir = Path.GetDirectoryName(Config.LauncherExe);
+        if (string.IsNullOrEmpty(launcherDir)) return false;
+        string targetRuntime = Path.Combine(launcherDir, "runtime", "jstars_runtime.exe");
+        if (!File.Exists(targetRuntime)) return false;
+        return string.Equals(GameSpec.ComputeSha256(targetRuntime), GameSpec.ComputeSha256(ModdedRuntimeSource), StringComparison.OrdinalIgnoreCase);
+    }
+
+    public void InstallModdedRuntime()
+    {
+        if (IsGameRuntimeRunning())
+            throw new InvalidOperationException("Close the game before switching runtime.");
+        if (!HasModdedRuntimeBinary)
+            throw new FileNotFoundException("Mod-Enabled runtime binary not found.", ModdedRuntimeSource);
+
+        string? launcherDir = Path.GetDirectoryName(Config.LauncherExe);
+        if (string.IsNullOrEmpty(launcherDir))
+            throw new InvalidOperationException("Launcher path is not configured.");
+
+        string targetRuntime = Path.Combine(launcherDir, "runtime", "jstars_runtime.exe");
+        string releaseJsonPath = Path.Combine(launcherDir, "release.json");
+        Directory.CreateDirectory(RuntimeBackupDir);
+
+        string bakRuntime = Path.Combine(RuntimeBackupDir, "jstars_runtime.vanilla.exe");
+        string bakRelease = Path.Combine(RuntimeBackupDir, "release.vanilla.json");
+        if (!File.Exists(bakRuntime) && File.Exists(targetRuntime))
+            File.Copy(targetRuntime, bakRuntime, overwrite: false);
+        if (!File.Exists(bakRelease) && File.Exists(releaseJsonPath))
+            File.Copy(releaseJsonPath, bakRelease, overwrite: false);
+
+        File.Copy(ModdedRuntimeSource, targetRuntime, overwrite: true);
+        string newSha = GameSpec.ComputeSha256(targetRuntime);
+
+        if (File.Exists(releaseJsonPath))
+        {
+            var dict = JsonSerializer.Deserialize<Dictionary<string, object>>(File.ReadAllText(releaseJsonPath), JsonOpts) ?? new();
+            dict["runtime_sha256"] = newSha;
+            WriteJsonAtomic(releaseJsonPath, dict);
+        }
+        Emit($"Installed Mod-Enabled jstars_runtime.exe (SHA-256 {newSha[..12]}...) and updated release.json.");
+    }
+
+    public void RestoreVanillaRuntime()
+    {
+        if (IsGameRuntimeRunning())
+            throw new InvalidOperationException("Close the game before switching runtime.");
+        string? launcherDir = Path.GetDirectoryName(Config.LauncherExe);
+        if (string.IsNullOrEmpty(launcherDir)) return;
+
+        string bakRuntime = Path.Combine(RuntimeBackupDir, "jstars_runtime.vanilla.exe");
+        string bakRelease = Path.Combine(RuntimeBackupDir, "release.vanilla.json");
+        if (File.Exists(bakRuntime))
+            File.Copy(bakRuntime, Path.Combine(launcherDir, "runtime", "jstars_runtime.exe"), overwrite: true);
+        if (File.Exists(bakRelease))
+            File.Copy(bakRelease, Path.Combine(launcherDir, "release.json"), overwrite: true);
+        Emit("Restored original stock J-Project Re:+ runtime.");
+    }
+
+    public DeployReport RestoreVanilla()
+    {
+        if (IsGameRuntimeRunning())
+        {
+            string err = "jstars_runtime.exe is currently running! Close the game before restoring vanilla.";
+            Emit("ERROR: " + err);
+            return new DeployReport(false, 0, 0, 0, 0, new List<string> { err });
+        }
+
+        var msgs = RestoreVanillaInternal(quiet: false);
+        return new DeployReport(true, 0, 0, 0, 0, msgs);
+    }
+
+    private List<string> RestoreVanillaInternal(bool quiet)
+    {
+        var msgs = new List<string>();
+        string gameFolder = !string.IsNullOrWhiteSpace(State.GameFolder) && Directory.Exists(State.GameFolder)
+            ? State.GameFolder
+            : Config.GameFolder;
+
+        if (string.IsNullOrWhiteSpace(gameFolder) || !Directory.Exists(gameFolder))
+        {
+            State = new DeployState();
+            SaveDeployState();
+            return msgs;
+        }
+
+        string dataPs4 = GameSpec.GetDataPs4Dir(gameFolder);
+
+        // 1. Restore all backed-up vanilla CPK TOCs (for every CPK that has a backup!)
+        int restoredCpks = 0;
+        foreach (var spec in GameSpec.Cpks)
+        {
+            string backupPath = Path.Combine(TocBackupDir, spec.FileName + ".toc.bak");
+            string metaPath = Path.Combine(TocBackupDir, spec.FileName + ".toc.json");
+            string cpkPath = Path.Combine(dataPs4, spec.FileName);
+
+            if (!File.Exists(backupPath) || !File.Exists(metaPath) || !File.Exists(cpkPath))
+                continue;
+
+            var meta = JsonSerializer.Deserialize<CpkDeployRecord>(File.ReadAllText(metaPath), JsonOpts)!;
+            byte[] currentToc = CpkArchive.ReadRawTocChunk(cpkPath);
+            string currentHash = GameSpec.ComputeSha256(currentToc);
+
+            if (!string.Equals(currentHash, meta.VanillaTocSha256, StringComparison.OrdinalIgnoreCase))
+            {
+                byte[] vanillaToc = File.ReadAllBytes(backupPath);
+                CpkArchive.WriteTocChunkInPlace(cpkPath, meta.TocOffset, vanillaToc, meta.ExpectedCpkSize);
+                restoredCpks++;
+                if (!quiet) Emit($"Restored vanilla TOC for {spec.FileName} (SHA-256 verified).");
+            }
+        }
+
+        // 2. Remove all deployed modded loose files and clean empty directories
+        int removedFiles = 0;
+        var dirsToPrune = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var rel in State.DeployedLooseFiles)
+        {
+            string full = Path.Combine(dataPs4, rel.Replace('/', Path.DirectorySeparatorChar));
+            if (File.Exists(full))
+            {
+                File.SetAttributes(full, FileAttributes.Normal);
+                File.Delete(full);
+                removedFiles++;
+            }
+            string? dir = Path.GetDirectoryName(full);
+            while (!string.IsNullOrEmpty(dir) &&
+                   !string.Equals(dir, dataPs4, StringComparison.OrdinalIgnoreCase) &&
+                   dir.StartsWith(dataPs4, StringComparison.OrdinalIgnoreCase))
+            {
+                dirsToPrune.Add(dir);
+                dir = Path.GetDirectoryName(dir);
+            }
+        }
+
+        // 3. Restore any backed-up vanilla loose files (movies, shareoverlayimage)
+        int restoredLoose = 0;
+        if (Directory.Exists(LooseBackupDir))
+        {
+            foreach (var bakFile in Directory.GetFiles(LooseBackupDir, "*", SearchOption.AllDirectories))
+            {
+                string rel = Path.GetRelativePath(LooseBackupDir, bakFile);
+                string dst = Path.Combine(dataPs4, rel);
+                Directory.CreateDirectory(Path.GetDirectoryName(dst)!);
+                File.Copy(bakFile, dst, overwrite: true);
+                restoredLoose++;
+            }
+        }
+
+        // 4. Prune empty directories created under data/PS4 and remove custom-roster.json
+        string customRosterFile = Path.Combine(gameFolder, "custom-roster.json");
+        if (File.Exists(customRosterFile))
+        {
+            try { File.Delete(customRosterFile); } catch { }
+        }
+        foreach (var dir in dirsToPrune.OrderByDescending(d => d.Length))
+        {
+            try
+            {
+                if (Directory.Exists(dir) && Directory.GetFileSystemEntries(dir).Length == 0)
+                    Directory.Delete(dir);
+            }
+            catch { }
+        }
+
+        State = new DeployState();
+        SaveDeployState();
+
+        string summary = $"Restored vanilla state ({restoredCpks} CPK TOC(s) restored, {removedFiles} deployed file(s) removed, {restoredLoose} vanilla loose file(s) restored).";
+        msgs.Add(summary);
+        if (!quiet) Emit(summary);
+        return msgs;
+    }
+
+    public void LaunchGame()
+    {
+        if (string.IsNullOrWhiteSpace(Config.LauncherExe) || !File.Exists(Config.LauncherExe))
+            throw new FileNotFoundException("J-Project-REplus-Launcher.exe path is not configured or does not exist.");
+
+        Process.Start(new ProcessStartInfo
+        {
+            FileName = Config.LauncherExe,
+            WorkingDirectory = Path.GetDirectoryName(Config.LauncherExe)!,
+            UseShellExecute = true,
+        });
+        Emit($"Launched {Path.GetFileName(Config.LauncherExe)}.");
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CreateHardLinkW(string lpFileName, string lpExistingFileName, IntPtr lpSecurityAttributes);
+
+    private static void DeploySingleFile(string source, string destination, bool preferHardlink)
+    {
+        if (preferHardlink &&
+            string.Equals(Path.GetPathRoot(source), Path.GetPathRoot(destination), StringComparison.OrdinalIgnoreCase))
+        {
+            if (CreateHardLinkW(destination, source, IntPtr.Zero))
+                return;
+        }
+        File.Copy(source, destination, overwrite: true);
+    }
+
+    private static string UnwrapSingleRootFolder(string dir)
+    {
+        var gameRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "data", "PS4", "battle", "character", "game", "map", "movie", "progress", "sound"
+        };
+
+        string current = dir;
+        for (int depth = 0; depth < 3; depth++)
+        {
+            var files = Directory.GetFiles(current);
+            var subdirs = Directory.GetDirectories(current);
+            if (files.Length == 0 && subdirs.Length == 1)
+            {
+                string subName = Path.GetFileName(subdirs[0]);
+                if (!gameRoots.Contains(subName))
+                {
+                    current = subdirs[0];
+                    continue;
+                }
+            }
+            break;
+        }
+        return current;
+    }
+
+    private void EnsureModManifest(string modDir, string fallbackName)
+    {
+        string path = Path.Combine(modDir, "mod.json");
+        if (File.Exists(path)) return;
+
+        WriteJsonAtomic(path, new ModManifest
+        {
+            Id = SanitizeId(Path.GetFileName(modDir)),
+            Name = fallbackName,
+            Version = "1.0.0",
+            Author = "Unknown",
+            Category = "Other",
+            Description = "",
+        });
+    }
+
+    private string UniqueModFolderName(string rawName)
+    {
+        string clean = string.Concat(rawName.Trim().Select(c => Path.GetInvalidFileNameChars().Contains(c) ? '_' : c));
+        if (string.IsNullOrWhiteSpace(clean)) clean = "NewMod";
+
+        string candidate = clean;
+        int n = 2;
+        while (Directory.Exists(Path.Combine(ModsDir, candidate)))
+        {
+            candidate = $"{clean}_{n++}";
+        }
+        return candidate;
+    }
+
+    private static string SanitizeId(string name)
+    {
+        var chars = name.ToLowerInvariant().Select(c =>
+            (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' ? c : '-').ToArray();
+        string s = new string(chars).Trim('-');
+        return string.IsNullOrEmpty(s) ? "mod" : s[..Math.Min(64, s.Length)];
+    }
+
+    private static void CopyDirectoryRecursive(string sourceDir, string destDir)
+    {
+        Directory.CreateDirectory(destDir);
+        foreach (var file in Directory.GetFiles(sourceDir))
+        {
+            File.Copy(file, Path.Combine(destDir, Path.GetFileName(file)), overwrite: true);
+        }
+        foreach (var dir in Directory.GetDirectories(sourceDir))
+        {
+            CopyDirectoryRecursive(dir, Path.Combine(destDir, Path.GetFileName(dir)));
+        }
+    }
+
+    private static void WriteJsonAtomic<T>(string path, T value)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        string tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            File.WriteAllText(tmp, JsonSerializer.Serialize(value, JsonOpts));
+            if (File.Exists(path)) File.Replace(tmp, path, null);
+            else File.Move(tmp, path);
+        }
+        finally
+        {
+            if (File.Exists(tmp)) try { File.Delete(tmp); } catch { }
+        }
+    }
+}

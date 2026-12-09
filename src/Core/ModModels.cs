@@ -1,0 +1,349 @@
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.CompilerServices;
+using System.Text.Json.Serialization;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+
+namespace JStarsModLoader.Core;
+
+public sealed class ModManifest
+{
+    [JsonPropertyName("id")]
+    public string Id { get; set; } = "";
+
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = "";
+
+    [JsonPropertyName("version")]
+    public string Version { get; set; } = "1.0.0";
+
+    [JsonPropertyName("author")]
+    public string Author { get; set; } = "Unknown";
+
+    [JsonPropertyName("category")]
+    public string Category { get; set; } = "Other";
+
+    [JsonPropertyName("description")]
+    public string Description { get; set; } = "";
+
+    /// <summary>"replacement" (default), "character" (add-on fighter), or "map" (add-on stage).</summary>
+    [JsonPropertyName("mod_type")]
+    public string ModType { get; set; } = "replacement";
+
+    [JsonPropertyName("base_character_id")]
+    public int BaseCharacterId { get; set; } = 0;
+
+    [JsonPropertyName("base_map_id")]
+    public int BaseMapId { get; set; } = 0;
+
+    [JsonPropertyName("logo")]
+    public string Logo { get; set; } = "";
+
+    [JsonPropertyName("banner")]
+    public string Banner { get; set; } = "";
+
+    // Backward-compatible legacy alias
+    [JsonPropertyName("image")]
+    public string Image { get; set; } = "";
+}
+
+public sealed class ModFileMapping
+{
+    public required string SourceFullPath { get; init; }
+    public required string SourceRelativePath { get; init; }
+    public required string TargetRelativePath { get; init; }
+    public required AssetTargetKind TargetKind { get; init; }
+    public required string TargetCpk { get; init; }
+    public required long ModFileSize { get; init; }
+    public required long OriginalFileSize { get; init; }
+    public required bool AutoMatched { get; init; }
+
+    public string NormalizedTargetKey => TargetRelativePath.Replace('\\', '/').ToLowerInvariant();
+    public string SizeDeltaText => OriginalFileSize > 0
+        ? $"{FormatBytes(ModFileSize)} (orig {FormatBytes(OriginalFileSize)})"
+        : FormatBytes(ModFileSize);
+
+    public static string FormatBytes(long bytes)
+    {
+        if (bytes < 1024) return $"{bytes} B";
+        if (bytes < 1024 * 1024) return $"{bytes / 1024.0:F1} KB";
+        if (bytes < 1024L * 1024 * 1024) return $"{bytes / (1024.0 * 1024):F2} MB";
+        return $"{bytes / (1024.0 * 1024 * 1024):F2} GB";
+    }
+}
+
+public sealed class ModEntry : INotifyPropertyChanged
+{
+    private bool isEnabled;
+    private int priority;
+    private int conflictCount;
+    private string conflictSummary = "";
+    private string? logoPath;
+    private ImageSource? logoImage;
+    private string? bannerPath;
+    private ImageSource? bannerImage;
+
+    public required string FolderName { get; init; }
+    public required string FolderPath { get; init; }
+    public required ModManifest Manifest { get; set; }
+    public required List<ModFileMapping> Files { get; set; }
+
+    public string? LogoPath => logoPath;
+    public ImageSource? LogoImage => logoImage;
+    public bool HasLogo => logoImage != null;
+
+    public string? BannerPath => bannerPath;
+    public ImageSource? BannerImage => bannerImage;
+    public bool HasBanner => bannerImage != null;
+
+    /// <summary>Shown in the Mods list: prefers dedicated square Logo, falls back to Banner.</summary>
+    public ImageSource? ListThumbnail => logoImage ?? bannerImage;
+    public bool HasListThumbnail => ListThumbnail != null;
+
+    public void ReloadMedia(string? newLogoPath, string? newBannerPath)
+    {
+        logoPath = newLogoPath;
+        logoImage = LoadImageUnlocked(newLogoPath);
+        bannerPath = newBannerPath;
+        bannerImage = LoadImageUnlocked(newBannerPath);
+        OnPropertyChanged(nameof(LogoPath));
+        OnPropertyChanged(nameof(LogoImage));
+        OnPropertyChanged(nameof(HasLogo));
+        OnPropertyChanged(nameof(BannerPath));
+        OnPropertyChanged(nameof(BannerImage));
+        OnPropertyChanged(nameof(HasBanner));
+        OnPropertyChanged(nameof(ListThumbnail));
+        OnPropertyChanged(nameof(HasListThumbnail));
+    }
+
+    private static ImageSource? LoadImageUnlocked(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return null;
+        try
+        {
+            byte[] bytes = File.ReadAllBytes(path);
+            using var ms = new MemoryStream(bytes);
+            var bmp = new BitmapImage();
+            bmp.BeginInit();
+            bmp.CacheOption = BitmapCacheOption.OnLoad;
+            bmp.CreateOptions = BitmapCreateOptions.IgnoreColorProfile;
+            bmp.StreamSource = ms;
+            bmp.EndInit();
+            bmp.Freeze();
+            return bmp;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public string Id => string.IsNullOrWhiteSpace(Manifest.Id) ? FolderName : Manifest.Id;
+    public string Name => string.IsNullOrWhiteSpace(Manifest.Name) ? FolderName : Manifest.Name;
+    public string Version => string.IsNullOrWhiteSpace(Manifest.Version) ? "1.0.0" : Manifest.Version;
+    public string Author => string.IsNullOrWhiteSpace(Manifest.Author) ? "Unknown" : Manifest.Author;
+    public string Category => string.IsNullOrWhiteSpace(Manifest.Category) ? "Other" : Manifest.Category;
+    public string Description => Manifest.Description ?? "";
+    public string ModType => string.IsNullOrWhiteSpace(Manifest.ModType) ? "replacement" : Manifest.ModType.ToLowerInvariant();
+    public bool IsAddonCharacter => ModType == "character";
+    public bool IsAddonMap => ModType == "map";
+    public bool IsAddon => IsAddonCharacter || IsAddonMap;
+    public string BadgeText => IsAddonCharacter
+        ? $"+ Fighter ({GameSpec.GetFighterName(Manifest.BaseCharacterId)})"
+        : IsAddonMap
+            ? $"+ Map ({GameSpec.GetStageName(Manifest.BaseMapId)})"
+            : Category;
+    public int FileCount => Files.Count;
+
+    public bool IsEnabled
+    {
+        get => isEnabled;
+        set { if (isEnabled != value) { isEnabled = value; OnPropertyChanged(); } }
+    }
+
+    public int Priority
+    {
+        get => priority;
+        set { if (priority != value) { priority = value; OnPropertyChanged(); } }
+    }
+
+    public int ConflictCount
+    {
+        get => conflictCount;
+        set { if (conflictCount != value) { conflictCount = value; OnPropertyChanged(); OnPropertyChanged(nameof(HasConflicts)); } }
+    }
+
+    public bool HasConflicts => conflictCount > 0;
+
+    public string ConflictSummary
+    {
+        get => conflictSummary;
+        set { if (conflictSummary != value) { conflictSummary = value; OnPropertyChanged(); } }
+    }
+
+    public long TotalBytes
+    {
+        get
+        {
+            long sum = 0;
+            foreach (var f in Files) sum += f.ModFileSize;
+            return sum;
+        }
+    }
+
+    public string TotalSizeText => ModFileMapping.FormatBytes(TotalBytes);
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+    private void OnPropertyChanged([CallerMemberName] string? name = null) =>
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+}
+
+public sealed class ModConflict
+{
+    public required string TargetRelativePath { get; init; }
+    public required string WinningModName { get; init; }
+    public required List<string> InvolvedModNames { get; init; }
+}
+
+public sealed class ModProfile
+{
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = "Default";
+
+    [JsonPropertyName("order")]
+    public List<string> Order { get; set; } = new();
+
+    [JsonPropertyName("enabled")]
+    public List<string> Enabled { get; set; } = new();
+}
+
+public sealed class LoaderConfig
+{
+    [JsonPropertyName("version")]
+    public int Version { get; set; } = 1;
+
+    [JsonPropertyName("game_folder")]
+    public string GameFolder { get; set; } = "";
+
+    [JsonPropertyName("launcher_exe")]
+    public string LauncherExe { get; set; } = "";
+
+    [JsonPropertyName("use_hardlinks")]
+    public bool UseHardlinks { get; set; } = true;
+
+    [JsonPropertyName("active_profile")]
+    public string ActiveProfile { get; set; } = "Default";
+
+    [JsonPropertyName("update_repo")]
+    public string UpdateRepo { get; set; } = "";
+
+    [JsonPropertyName("auto_check_updates")]
+    public bool AutoCheckUpdates { get; set; } = true;
+
+    [JsonPropertyName("profiles")]
+    public List<ModProfile> Profiles { get; set; } = new();
+}
+
+public sealed class DeployState
+{
+    [JsonPropertyName("deployed")]
+    public bool Deployed { get; set; }
+
+    [JsonPropertyName("deployed_at_utc")]
+    public string DeployedAtUtc { get; set; } = "";
+
+    [JsonPropertyName("game_folder")]
+    public string GameFolder { get; set; } = "";
+
+    [JsonPropertyName("profile_name")]
+    public string ProfileName { get; set; } = "";
+
+    [JsonPropertyName("deployed_mods")]
+    public List<string> DeployedMods { get; set; } = new();
+
+    [JsonPropertyName("modified_cpks")]
+    public Dictionary<string, CpkDeployRecord> ModifiedCpks { get; set; } = new();
+
+    [JsonPropertyName("deployed_loose_files")]
+    public List<string> DeployedLooseFiles { get; set; } = new();
+
+    [JsonPropertyName("backed_up_vanilla_loose_files")]
+    public List<string> BackedUpVanillaLooseFiles { get; set; } = new();
+}
+
+public sealed class CpkDeployRecord
+{
+    [JsonPropertyName("toc_offset")]
+    public long TocOffset { get; set; }
+
+    [JsonPropertyName("toc_size")]
+    public long TocSize { get; set; }
+
+    [JsonPropertyName("expected_cpk_size")]
+    public long ExpectedCpkSize { get; set; }
+
+    [JsonPropertyName("vanilla_toc_sha256")]
+    public string VanillaTocSha256 { get; set; } = "";
+
+    [JsonPropertyName("masked_paths")]
+    public List<string> MaskedPaths { get; set; } = new();
+}
+
+public sealed class CustomRosterManifest
+{
+    [JsonPropertyName("version")]
+    public int Version { get; set; } = 1;
+
+    [JsonPropertyName("characters")]
+    public List<CustomRosterCharacter> Characters { get; set; } = new();
+
+    [JsonPropertyName("maps")]
+    public List<CustomRosterMap> Maps { get; set; } = new();
+}
+
+public sealed class CustomRosterCharacter
+{
+    [JsonPropertyName("id")]
+    public string Id { get; set; } = "";
+
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = "";
+
+    [JsonPropertyName("author")]
+    public string Author { get; set; } = "";
+
+    [JsonPropertyName("base_character_id")]
+    public int BaseCharacterId { get; set; }
+
+    [JsonPropertyName("files")]
+    public Dictionary<string, string> Files { get; set; } = new();
+}
+
+public sealed class CustomRosterMap
+{
+    [JsonPropertyName("id")]
+    public string Id { get; set; } = "";
+
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = "";
+
+    [JsonPropertyName("author")]
+    public string Author { get; set; } = "";
+
+    [JsonPropertyName("base_map_id")]
+    public int BaseMapId { get; set; }
+
+    [JsonPropertyName("files")]
+    public Dictionary<string, string> Files { get; set; } = new();
+}
+
+public sealed record DeployReport(
+    bool Success,
+    int EnabledModCount,
+    int DeployedFileCount,
+    int MaskedCpkEntryCount,
+    int ModifiedCpkCount,
+    List<string> Messages);

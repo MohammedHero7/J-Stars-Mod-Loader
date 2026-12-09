@@ -1,0 +1,21 @@
+# Build outputs & binaries (distributed via GitHub Releases)
+JStarsModLoader.exe
+runtime/
+publish/
+src/bin/
+src/obj/
+*.user
+*.suo
+
+# Release & sample mod archives (distributed via GitHub Releases, never commit game .pak assets)
+J-Stars-ModLoader-*.zip
+Addon-*.zip
+*-TestMod.zip
+banner.png
+
+# Local user state & personal mod library
+mods/
+backups/
+config.json
+deploy-state.json
+update-repo.txt
