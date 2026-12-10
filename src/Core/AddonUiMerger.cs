@@ -41,6 +41,9 @@ public static class AddonUiMerger
         /// <summary>Folder names of Add-on Characters whose portrait was merged.</summary>
         public HashSet<string> CharsWithPortrait { get; } = new(StringComparer.OrdinalIgnoreCase);
         public List<string> Messages { get; } = new();
+        /// <summary>Standalone Add-on UI texture pack (null when nothing was merged).</summary>
+        public string? UiSrdPath { get; set; }
+        public string? UiSrdvPath { get; set; }
     }
 
     /// <param name="outDir">Folder that receives generated packs (wiped first).</param>
@@ -76,27 +79,22 @@ public static class AddonUiMerger
         static ModFileMapping? FindFile(ModEntry mod, string normalizedKey) =>
             mod.Files.FirstOrDefault(f => string.Equals(f.NormalizedTargetKey, normalizedKey, StringComparison.OrdinalIgnoreCase));
 
-        void Save(string targetRel, byte[] data)
-        {
-            string path = Path.Combine(outDir, targetRel.Replace('/', Path.DirectorySeparatorChar));
-            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            File.WriteAllBytes(path, data);
-            result.Files[targetRel] = path;
-        }
-
-        // Every Add-on UI texture goes into the resident progress_character_img_ALL pack. Its memory region has
-        // room to grow (the runtime enlarges its slot buffer to fit), while the Stage Select pack sits in a region
-        // sized exactly for the vanilla file, so growing it corrupted memory and crashed at battle start.
-        byte[]? dstM = null, dstV = null;
-        string dstMRel = CharacterImgM, dstVRel = CharacterImgV;
+        // Every Add-on UI texture goes into a standalone texture pack (custom-ui.srd + custom-ui.srdv) that the
+        // Mod-Enabled runtime loads into its own GPU memory. No game pack is modified: growing the game's packs
+        // overflowed their fixed memory regions (corrupted menu background, crash at battle start).
+        byte[]? uiSrd = null, uiSrdv = null;
         bool changed = false;
 
         void EnsureDest()
         {
-            if (dstM != null && dstV != null) return;
-            dstM = ReadBase(CharacterImgM, out dstMRel);
-            dstV = ReadBase(CharacterImgV, out dstVRel);
-            if (dstM == null || dstV == null) throw new FileNotFoundException("progress_character_img_ALL pack not found in game CPKs.");
+            if (uiSrd != null && uiSrdv != null) return;
+            byte[]? bm = ReadBase(CharacterImgM, out _);
+            byte[]? bv = ReadBase(CharacterImgV, out _);
+            if (bm == null || bv == null) throw new FileNotFoundException("progress_character_img_ALL pack not found in game CPKs.");
+            var at = SrdPack.FindTexture(bm, bv, "_rgb8_256_chara_ico_000.png")
+                     ?? throw new InvalidDataException($"portrait SRD not found in {CharacterImgM}");
+            uiSrd = SrdPack.StripTextures(at.Srd); // same $CFH/$RSF framing and $RSI conventions as the portrait pack
+            uiSrdv = Array.Empty<byte>();
         }
 
         void CopyInto(byte[] srcM, byte[] srcV, string srcName, string dstName)
@@ -104,10 +102,11 @@ public static class AddonUiMerger
             EnsureDest();
             var src = SrdPack.FindTexture(srcM, srcV, srcName)
                       ?? throw new InvalidDataException($"{srcName} not found in the source pack");
-            var at = SrdPack.FindTexture(dstM!, dstV!, "_rgb8_256_chara_ico_000.png")
-                     ?? throw new InvalidDataException($"portrait SRD not found in {CharacterImgM}");
-            var (srd, srdv) = SrdPack.CopyTexture(src.Srd, src.Srdv, srcName, at.Srd, at.Srdv, dstName);
-            (dstM, dstV) = SrdPack.ReplaceAt(dstM!, dstV!, at.Path, srd, srdv);
+            // $RSI header template comes from the vanilla portrait pack (StripTextures removed its TXRs).
+            byte[]? bm = ReadBase(CharacterImgM, out _);
+            byte[]? bv = ReadBase(CharacterImgV, out _);
+            var template = SrdPack.FindTexture(bm!, bv!, "_rgb8_256_chara_ico_000.png")!;
+            (uiSrd, uiSrdv) = SrdPack.CopyTexture(src.Srd, src.Srdv, srcName, uiSrd!, uiSrdv!, dstName, template.Srd);
             changed = true;
         }
 
@@ -187,10 +186,14 @@ public static class AddonUiMerger
             }
         }
 
-        if (changed && dstM != null && dstV != null)
+        if (changed && uiSrd != null && uiSrdv != null)
         {
-            Save(dstMRel, dstM);
-            Save(dstVRel, dstV);
+            Directory.CreateDirectory(outDir);
+            result.UiSrdPath = Path.Combine(outDir, "custom-ui.srd");
+            result.UiSrdvPath = Path.Combine(outDir, "custom-ui.srdv");
+            File.WriteAllBytes(result.UiSrdPath, uiSrd);
+            File.WriteAllBytes(result.UiSrdvPath, uiSrdv);
+            result.Messages.Add($"Wrote Add-on UI texture pack ({uiSrdv.Length / 1024} KB) loaded by the Mod-Enabled runtime; no game pack modified.");
         }
 
         return result;

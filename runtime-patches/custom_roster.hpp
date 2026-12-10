@@ -5,6 +5,7 @@
 #include "training_runtime.hpp"
 #include "stage_trace.hpp"
 #include "destroyed_stage.hpp"
+#include "core/libraries/kernel/memory.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -59,11 +60,12 @@ inline uintptr_t base{};
 inline bool loaded{};
 inline std::vector<CustomCharacter> characters;
 inline std::vector<CustomMap> maps;
+inline fs::path ui_srd_path;   // standalone Add-on UI texture pack written by the Mod Loader (custom-ui.srd/.srdv)
+inline fs::path ui_srdv_path;
 
 // Extended native Character Select grid buffers (4 rows per column)
 inline int grid_custom[MaxGridCols][4]{};
 inline int grid_base[MaxGridCols][4]{};
-inline int grid_icon[MaxGridCols][4]{};   // grid_base, but custom cells use their merged portrait id when present
 inline bool grid_ready{false};
 
 // Live selection state across all 6 battle seats (0..3 playable, 4..5 support)
@@ -178,62 +180,10 @@ inline void __attribute__((sysv_abi)) DynamicPacketInitHook(void* app, void* cfg
     reinterpret_cast<Native>(dynamic_packet_init_hook.Original())(app, cfg);
 }
 
-// Shared UI packs are loaded (decompressed) into fixed slot buffers sized exactly for the vanilla files.
-// The Mod Loader appends Add-on textures to some of them, so grow exactly those buffers to fit the deployed file.
-struct PackBuffer {
-    int mem_type;
-    int slot;
-    uint32_t vanilla_size;
-    uint32_t align;
-    const char* rel; // under data/PS4/
-    uint32_t needed{0};
-};
-inline PackBuffer pack_buffers[] = {
-    {1, 1, 0xd36000u, 0x1000u, "progress/character_img/progress_character_img_ALL_v.pak"},
-    {0, 0, 0x2800u,   0x40u,   "progress/character_img/progress_character_img_ALL_m.pak"},
-    {0, 0, 0x8000u,   0x40u,   "progress/character_img/progress_character_img_ALL_m.pak"},
-};
-
-// Decompressed size of a deployed pack ($CMP header) or its raw size; 0 when absent.
-inline uint32_t DeployedPackSize(const fs::path& file) {
-    std::error_code ec;
-    if (!fs::is_regular_file(file, ec)) return 0;
-    std::ifstream f(file, std::ios::binary);
-    unsigned char h[0x20]{};
-    if (!f.read(reinterpret_cast<char*>(h), sizeof(h))) return static_cast<uint32_t>(fs::file_size(file, ec));
-    if (std::memcmp(h, "$CMP", 4) == 0) {
-        return (uint32_t{h[16]} << 24) | (uint32_t{h[17]} << 16) | (uint32_t{h[18]} << 8) | uint32_t{h[19]};
-    }
-    return static_cast<uint32_t>(fs::file_size(file, ec));
-}
-
-inline void ScanPackBuffers(const fs::path& game_folder) {
-    for (auto& b : pack_buffers) {
-        b.needed = DeployedPackSize(game_folder / "data" / "PS4" / fs::u8path(b.rel));
-        if (b.needed > b.vanilla_size) {
-            std::printf("JSTARS_CUSTOM_ROSTER pack_buffer '%s' needs 0x%x (vanilla buffer 0x%x)\n",
-                        b.rel, b.needed, b.vanilla_size);
-            std::fflush(stdout);
-        }
-    }
-}
-
 inline void __attribute__((sysv_abi)) AllocSlotBlockHook(
     void* loader, int mem_type, int slot_idx, uint32_t size, uint32_t align) {
     using Native = void(__attribute__((sysv_abi))*)(void*, int, int, uint32_t, uint32_t);
     uint32_t expanded = size;
-    for (const auto& b : pack_buffers) {
-        if (b.mem_type == mem_type && b.slot == slot_idx && b.vanilla_size == size && b.align == align &&
-            b.needed > size) {
-            expanded = (b.needed + 0x1000u + 0xfffu) & ~0xfffu;
-            std::printf("JSTARS_MEM_EXPAND pack_buffer '%s' type=%d slot=%d 0x%x -> 0x%x\n",
-                        b.rel, mem_type, slot_idx, size, expanded);
-            std::fflush(stdout);
-            reinterpret_cast<void(__attribute__((sysv_abi))*)(void*, int, int, uint32_t, uint32_t)>(
-                alloc_slot_block_hook.Original())(loader, mem_type, slot_idx, expanded, align);
-            return;
-        }
-    }
     if (loader && size > 0) {
         const int pool_id = JStarsMotionProbe::Field<int>(loader, 0x20);
         if (pool_id >= 16 && pool_id <= 21) {
@@ -454,8 +404,9 @@ inline bool Load(const fs::path& game_folder) {
             }
         }
 
+        ui_srd_path = fs::u8path(doc.value("ui_srd", std::string{}));
+        ui_srdv_path = fs::u8path(doc.value("ui_srdv", std::string{}));
         loaded = !characters.empty() || !maps.empty();
-        ScanPackBuffers(game_folder);
         std::printf("JSTARS_CUSTOM_ROSTER loaded characters=%zu maps=%zu path=%s\n",
                     characters.size(), maps.size(), manifest_path.string().c_str());
         std::fflush(stdout);
@@ -487,21 +438,57 @@ inline void* FindUiTexture(void* container, const char* name) {
     return reinterpret_cast<FindTextureFn>(base + 0x3376a0)(container, name);
 }
 
-// Texture set over the resident progress_character_img_ALL pack (where the Mod Loader merges every Add-on UI
-// texture, including Stage Select previews). Built once, the same way Character Select builds its portrait set
-// (0x109d4c): loader = progress_manager(0x7f2b98)->loaders[8] (+0x90), SRD = slot 0 entry 0, SRDV = slot 1 entry 0.
-inline void* resident_ui_set = nullptr;
+// Standalone Add-on UI texture set (portraits, Stage Select previews). The Mod Loader writes custom-ui.srd/.srdv;
+// we copy them into freshly allocated GPU-visible direct memory (no game buffer is touched or grown) and build a
+// texture set over it the same way Character Select builds its portrait set (0x109d4c: new 0x58, ctor 0x336560,
+// build 0x336730(set, srd, nullptr, srdv, allocator 0x336180())).
+inline void* custom_ui_set = nullptr;
+inline bool custom_ui_attempted = false;
 
-inline void* ResidentUiSet() {
-    if (resident_ui_set || !base) return resident_ui_set;
-    void* mgr = *reinterpret_cast<void**>(base + 0x7f2b98);
-    if (!mgr) return nullptr;
-    void* loader = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(mgr) + 0x90);
-    if (!loader) return nullptr;
-    using SlotDataFn = void*(__attribute__((sysv_abi))*)(void*, int, int);
-    void* srd = reinterpret_cast<SlotDataFn>(base + 0x2940b0)(loader, 0, 0);
-    void* srdv = reinterpret_cast<SlotDataFn>(base + 0x2940b0)(loader, 1, 0);
-    if (!srd || !srdv || std::memcmp(srd, "$CFH", 4) != 0) return nullptr;
+inline std::vector<uint8_t> ReadWholeFile(const fs::path& p) {
+    std::vector<uint8_t> data;
+    std::error_code ec;
+    if (p.empty() || !fs::is_regular_file(p, ec)) return data;
+    std::ifstream f(p, std::ios::binary);
+    data.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    return data;
+}
+
+inline void* CustomUiSet() {
+    if (custom_ui_set || custom_ui_attempted || !base) return custom_ui_set;
+    custom_ui_attempted = true;
+    const auto srd = ReadWholeFile(ui_srd_path);
+    const auto srdv = ReadWholeFile(ui_srdv_path);
+    if (srd.size() < 16 || std::memcmp(srd.data(), "$CFH", 4) != 0 || srdv.empty()) {
+        std::printf("JSTARS_CUSTOM_ROSTER custom_ui pack missing (srd=%zu srdv=%zu)\n", srd.size(), srdv.size());
+        std::fflush(stdout);
+        return nullptr;
+    }
+    const auto align64k = [](uint64_t x) { return (x + 0xffffull) & ~0xffffull; };
+    const uint64_t srd_len = align64k(srd.size());
+    const uint64_t total = srd_len + align64k(srdv.size());
+    namespace K = Libraries::Kernel;
+    s64 phys = 0;
+    s32 rc = K::sceKernelAllocateDirectMemory(0, static_cast<s64>(K::sceKernelGetDirectMemorySize()), total, 0x10000,
+                                              K::ORBIS_KERNEL_WC_GARLIC, &phys);
+    if (rc != 0) {
+        std::printf("JSTARS_CUSTOM_ROSTER custom_ui AllocateDirectMemory(0x%llx) failed rc=0x%x\n",
+                    static_cast<unsigned long long>(total), rc);
+        std::fflush(stdout);
+        return nullptr;
+    }
+    void* addr = nullptr;
+    rc = K::sceKernelMapDirectMemory(&addr, total, K::ORBIS_KERNEL_PROT_CPU_RW | K::ORBIS_KERNEL_PROT_GPU_RW, 0, phys,
+                                     0x10000);
+    if (rc != 0 || !addr) {
+        std::printf("JSTARS_CUSTOM_ROSTER custom_ui MapDirectMemory failed rc=0x%x\n", rc);
+        std::fflush(stdout);
+        return nullptr;
+    }
+    auto* mem = static_cast<uint8_t*>(addr);
+    std::memcpy(mem, srd.data(), srd.size());
+    std::memcpy(mem + srd_len, srdv.data(), srdv.size());
+
     using NewFn = void*(__attribute__((sysv_abi))*)(size_t);
     using CtorFn = void(__attribute__((sysv_abi))*)(void*);
     using AllocatorFn = void*(__attribute__((sysv_abi))*)();
@@ -510,11 +497,11 @@ inline void* ResidentUiSet() {
     if (!set) return nullptr;
     reinterpret_cast<CtorFn>(base + 0x336560)(set);
     void* alloc = reinterpret_cast<AllocatorFn>(base + 0x336180)();
-    reinterpret_cast<BuildFn>(base + 0x336730)(set, srd, nullptr, srdv, alloc);
-    resident_ui_set = set;
-    std::printf("JSTARS_CUSTOM_ROSTER resident_ui_set built %p\n", set);
+    reinterpret_cast<BuildFn>(base + 0x336730)(set, mem, nullptr, mem + srd_len, alloc);
+    custom_ui_set = set;
+    std::printf("JSTARS_CUSTOM_ROSTER custom_ui set=%p mem=%p srd=%zu srdv=%zu\n", set, addr, srd.size(), srdv.size());
     std::fflush(stdout);
-    return resident_ui_set;
+    return custom_ui_set;
 }
 
 inline int CustomCharTextureId(int custom_idx) {
@@ -522,25 +509,22 @@ inline int CustomCharTextureId(int custom_idx) {
     return CustomCharTextureBase + characters[static_cast<size_t>(custom_idx)].ui_slot;
 }
 
-// Returns the merged portrait id for a custom character if its texture exists in this container, else -1.
-inline int ResolveCustomPortraitId(void* container, int custom_idx) {
+// Merged portrait texture of a custom character from the Add-on UI set, or nullptr.
+inline void* CustomPortraitTexture(int custom_idx) {
     const int tid = CustomCharTextureId(custom_idx);
-    if (tid < 0 || !container) return -1;
+    if (tid < 0) return nullptr;
     char name[64];
     std::snprintf(name, sizeof(name), "_rgb8_256_chara_ico_%03d.png", tid);
-    const bool found = FindUiTexture(container, name) != nullptr;
-    // Log once per (container, texture, result) change so a test run shows whether the merged portrait exists.
-    static void* last_container = nullptr;
+    void* tex = FindUiTexture(CustomUiSet(), name);
     static int last_tid = -1;
     static int last_found = -1;
-    if (container != last_container || tid != last_tid || static_cast<int>(found) != last_found) {
-        last_container = container;
+    if (tid != last_tid || static_cast<int>(tex != nullptr) != last_found) {
         last_tid = tid;
-        last_found = found;
-        std::printf("JSTARS_CUSTOM_ROSTER portrait lookup '%s' container=%p found=%d\n", name, container, found ? 1 : 0);
+        last_found = tex != nullptr;
+        std::printf("JSTARS_CUSTOM_ROSTER portrait '%s' found=%d\n", name, tex ? 1 : 0);
         std::fflush(stdout);
     }
-    return found ? tid : -1;
+    return tex;
 }
 
 // ---------------------------------------------------------------------------
@@ -656,69 +640,78 @@ inline void __attribute__((sysv_abi)) BuildCharacterGridHook(void* save_data) {
 
 inline void __attribute__((sysv_abi)) PortraitIconLoadHook(void* panel) {
     using Native = void(__attribute__((sysv_abi))*)(void*);
-    if (base && grid_ready && panel) {
-        // Tiles look up "_rgb8_256_chara_ico_%03d.png" by grid id in the portrait registry (panel+0x80).
-        // Custom tiles use their merged portrait (_rgb8_256_chara_ico_1000+.png) when the Mod Loader added one,
-        // otherwise they fall back to the base character's portrait.
-        void* container = JStarsMotionProbe::Field<void*>(panel, 0x80);
-        {
-            std::lock_guard lock(gate);
-            std::memcpy(grid_icon, grid_base, sizeof(grid_icon));
-            for (int c = 0; c < MaxGridCols; ++c) {
-                for (int r = 0; r < 4; ++r) {
-                    const int v = grid_custom[c][r];
-                    if (v < CustomCharBaseId) continue;
-                    const int tid = ResolveCustomPortraitId(container, v - CustomCharBaseId);
-                    if (tid >= 0) grid_icon[c][r] = tid;
-                }
-            }
-        }
-        auto* grid_ptr_slot = reinterpret_cast<void**>(base + 0x7e3df8);
-        void* prev = *grid_ptr_slot;
-        *grid_ptr_slot = grid_icon;
+    if (!(base && grid_ready && panel)) {
         reinterpret_cast<Native>(portrait_icon_hook.Original())(panel);
-        *grid_ptr_slot = prev;
         return;
     }
+    // Native pass with base ids (custom tiles get the base character's portrait as a fallback)...
+    auto* grid_ptr_slot = reinterpret_cast<void**>(base + 0x7e3df8);
+    void* prev = *grid_ptr_slot;
+    *grid_ptr_slot = grid_base;
     reinterpret_cast<Native>(portrait_icon_hook.Original())(panel);
+    *grid_ptr_slot = prev;
+
+    // ...then put each custom tile's own portrait from the Add-on UI set on its widget (same lookup as 0x109a20:
+    // id = 0xfdf00([panel+0x78], fba70() ? [panel+0x48] : 0, row), widget = 0x1fc070(layout, [0x7e7f70 + row*4])).
+    void* ui = PanelUi(panel);
+    void* layout = ui ? *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(ui) + 0x8) : nullptr;
+    if (!layout) return;
+    using IntFn = int(__attribute__((sysv_abi))*)();
+    using GridValueFn = int(__attribute__((sysv_abi))*)(int, int, int);
+    const int page = reinterpret_cast<IntFn>(base + 0xfba70)() ? JStarsMotionProbe::Field<int>(panel, 0x48) : 0;
+    const int col = JStarsMotionProbe::Field<int>(panel, 0x78);
+    for (int row = 0; row < 4; ++row) {
+        const int v = reinterpret_cast<GridValueFn>(base + 0xfdf00)(col, page, row);
+        if (v < CustomCharBaseId) continue;
+        void* tex = CustomPortraitTexture(v - CustomCharBaseId);
+        if (!tex) continue;
+        const int widget_id = *reinterpret_cast<const int*>(base + 0x7e7f70 + static_cast<uintptr_t>(row) * 4);
+        void* widget = reinterpret_cast<FindWidgetFn>(base + 0x1fc070)(layout, widget_id);
+        if (widget) reinterpret_cast<SetWidgetTexFn>(base + 0x200880)(widget, tex);
+    }
 }
 
-// 0x110ca0: per-seat selected-fighter portraits on Character Select (6 seats, two id arrays in the scene,
-// portrait registry at scene+0x430). Confirmed custom seats hold the base id, hovered custom tiles hold 1000+idx;
-// temporarily swap both to the merged portrait id so Goku Black shows Goku Black instead of Goku/blank.
+// 0x110ca0: per-seat selected-fighter portraits on Character Select (6 seats, two widgets per seat).
+// After the native pass, put custom fighters' portraits from the Add-on UI set on those widgets.
+// Widget = 0x1fc260(layout, [0x7e8500 + seat*4], [0x7e8518] / [0x7e851c]); state/id at scene+0x5c/+0x60 and
+// scene+0x2bc/+0x2c0 (+seat*0x2c). Confirmed custom seats hold the base id, hovered custom tiles hold 1000+idx.
 inline void __attribute__((sysv_abi)) SeatPortraitHook(void* scene) {
     using Native = void(__attribute__((sysv_abi))*)(void*);
-    if (!base || !scene || characters.empty()) {
-        reinterpret_cast<Native>(seat_portrait_hook.Original())(scene);
-        return;
-    }
-    void* container = JStarsMotionProbe::Field<void*>(scene, 0x430);
-    struct Saved { int* field; int value; };
-    std::array<Saved, 12> saved{};
-    size_t n = 0;
-    {
-        std::lock_guard lock(gate);
-        for (int s = 0; s < 6; ++s) {
-            for (const uintptr_t off : {uintptr_t{0x60}, uintptr_t{0x2c0}}) {
-                auto* field = reinterpret_cast<int*>(reinterpret_cast<uintptr_t>(scene) + off + static_cast<uintptr_t>(s) * 0x2c);
-                const int v = *field;
-                int idx = -1;
+    reinterpret_cast<Native>(seat_portrait_hook.Original())(scene);
+    if (!base || !scene || characters.empty()) return;
+    void* ui = PanelUi(scene);
+    void* layout = ui ? *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(ui) + 0x8) : nullptr;
+    if (!layout) return;
+    using SubWidgetFn = void*(__attribute__((sysv_abi))*)(void*, int, int);
+    for (int s = 0; s < 6; ++s) {
+        const struct { uintptr_t state; uintptr_t id; uintptr_t sub_rva; } parts[] = {
+            {0x5c, 0x60, 0x7e8518},
+            {0x2bc, 0x2c0, 0x7e851c},
+        };
+        for (const auto& part : parts) {
+            const uintptr_t off = static_cast<uintptr_t>(s) * 0x2c;
+            const int state = JStarsMotionProbe::Field<int>(scene, part.state + off);
+            if (state == 1 || state == 2) continue; // random / empty
+            const int v = JStarsMotionProbe::Field<int>(scene, part.id + off);
+            int idx = -1;
+            {
+                std::lock_guard lock(gate);
                 if (v >= CustomCharBaseId) {
                     idx = v - CustomCharBaseId;
                 } else if (seat_custom_char[s] >= 0 && static_cast<size_t>(seat_custom_char[s]) < characters.size() &&
                            characters[static_cast<size_t>(seat_custom_char[s])].base_character_id == v) {
                     idx = seat_custom_char[s];
                 }
-                if (idx < 0) continue;
-                const int tid = ResolveCustomPortraitId(container, idx);
-                if (tid < 0 || tid == v) continue;
-                saved[n++] = {field, v};
-                *field = tid;
             }
+            if (idx < 0) continue;
+            void* tex = CustomPortraitTexture(idx);
+            if (!tex) continue;
+            const int id = *reinterpret_cast<const int*>(base + 0x7e8500 + static_cast<uintptr_t>(s) * 4);
+            const int sub = *reinterpret_cast<const int*>(base + part.sub_rva);
+            void* widget = reinterpret_cast<SubWidgetFn>(base + 0x1fc260)(layout, id, sub);
+            if (widget) reinterpret_cast<SetWidgetTexFn>(base + 0x200880)(widget, tex);
         }
     }
-    reinterpret_cast<Native>(seat_portrait_hook.Original())(scene);
-    for (size_t i = 0; i < n; ++i) *saved[i].field = saved[i].value;
 }
 
 inline void __attribute__((sysv_abi)) SeriesLogoLoadHook(void* panel) {
@@ -998,8 +991,7 @@ inline void ApplyCustomStageThumb(void* panel, int map_idx) {
         if (!widget) continue;
         char name[64];
         std::snprintf(name, sizeof(name), part.fmt, tex_id);
-        void* tex = FindUiTexture(pack, name);
-        if (!tex) tex = FindUiTexture(ResidentUiSet(), name);
+        void* tex = FindUiTexture(CustomUiSet(), name);
         if (tex) reinterpret_cast<SetWidgetTexFn>(base + 0x200880)(widget, tex);
         static int logged_found[2] = {-1, -1};
         const int part_idx = (&part == &parts[0]) ? 0 : 1;

@@ -1038,7 +1038,12 @@ public sealed class ModManager
         string customRosterPath = Path.Combine(gameFolder, "custom-roster.json");
         if (addonChars.Count > 0 || addonMaps.Count > 0)
         {
-            var roster = new CustomRosterManifest { Version = 1 };
+            var roster = new CustomRosterManifest
+            {
+                Version = 1,
+                UiSrd = uiMerge?.UiSrdPath?.Replace(Path.DirectorySeparatorChar, '/'),
+                UiSrdv = uiMerge?.UiSrdvPath?.Replace(Path.DirectorySeparatorChar, '/'),
+            };
             for (int slot = 0; slot < addonChars.Count; slot++)
             {
                 var c = addonChars[slot];

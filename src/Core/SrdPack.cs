@@ -459,6 +459,18 @@ public static class SrdPack
         return Encoding.ASCII.GetString(srd, start, (z < 0 ? end : z) - start);
     }
 
+    /// <summary>Returns a copy of the SRD with every $TXR block removed ($CFH/$RSF/... and the $CT0 terminator kept).</summary>
+    public static byte[] StripTextures(byte[] srd)
+    {
+        var outp = new MemoryStream();
+        foreach (var b in Blocks(srd, 0, srd.Length))
+        {
+            if (b.Tag == "$TXR") continue;
+            outp.Write(srd, b.Pos, b.End - b.Pos);
+        }
+        return outp.ToArray();
+    }
+
     public static bool HasTexture(byte[] srd, string name) =>
         TextureNames(srd).Exists(n => string.Equals(n, name, StringComparison.OrdinalIgnoreCase));
 
@@ -469,7 +481,8 @@ public static class SrdPack
     /// (its old pixel data simply becomes unreferenced).
     /// </summary>
     public static (byte[] Srd, byte[] Srdv) CopyTexture(byte[] srcSrd, byte[] srcSrdv, string sourceName,
-                                                        byte[] dstSrd, byte[] dstSrdv, string newName)
+                                                        byte[] dstSrd, byte[] dstSrdv, string newName,
+                                                        byte[]? rsiTemplateSrd = null)
     {
         Block? srcTxr = null;
         Block srcRsi = default;
@@ -497,12 +510,13 @@ public static class SrdPack
         // alignment word). Textures copied from a different pack type (e.g. a 256 icon pack: header 00 05 08 01)
         // are otherwise not registered by the destination's texture set and lookups for them fail.
         byte[]? template = null;
-        foreach (var b in Blocks(dstSrd, 0, dstSrd.Length))
+        byte[] templSrd = rsiTemplateSrd ?? dstSrd;
+        foreach (var b in Blocks(templSrd, 0, templSrd.Length))
         {
             if (b.Tag != "$TXR") continue;
-            if (FirstRsi(dstSrd, b) is { } tr && tr.DataLen >= 0x20)
+            if (FirstRsi(templSrd, b) is { } tr && tr.DataLen >= 0x20)
             {
-                template = dstSrd.AsSpan(tr.DataStart, Math.Min(tr.DataLen, 0x20)).ToArray();
+                template = templSrd.AsSpan(tr.DataStart, Math.Min(tr.DataLen, 0x20)).ToArray();
                 break;
             }
         }

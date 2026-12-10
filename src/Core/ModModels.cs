@@ -302,6 +302,15 @@ public sealed class CustomRosterManifest
 
     [JsonPropertyName("maps")]
     public List<CustomRosterMap> Maps { get; set; } = new();
+
+    /// <summary>Standalone Add-on UI texture pack (portraits, stage previews) loaded by the runtime into its own GPU memory.</summary>
+    [JsonPropertyName("ui_srd")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? UiSrd { get; set; }
+
+    [JsonPropertyName("ui_srdv")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? UiSrdv { get; set; }
 }
 
 public sealed class CustomRosterCharacter
