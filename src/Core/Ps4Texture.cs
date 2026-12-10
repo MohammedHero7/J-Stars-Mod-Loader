@@ -40,6 +40,11 @@ public static class Ps4Texture
         }
         int ew = (w + elemPx - 1) / elemPx, eh = (h + elemPx - 1) / elemPx;
         int count = data.Length / elemBytes;
+        // The header word @4 is not the tiling mode (standing art uses 2 with plain micro tiles). Detect by size:
+        // 8x8-element micro tiles in row-major order fill exactly ceil(ew/8)*ceil(eh/8) tiles; otherwise fall back
+        // to Z-order over a power-of-two grid (layout some third-party tools write for small icons).
+        int microTileBytes = ((ew + 7) / 8) * ((eh + 7) / 8) * 64 * elemBytes;
+        layout = data.Length == microTileBytes ? 0 : 2;
         var outp = new byte[w * h * 4];
         var block = new byte[64]; // 4x4 BGRA
         for (int i = 0; i < count; i++)
@@ -189,6 +194,59 @@ public static class Ps4Texture
         var outp = Resize(cropped, cw, ch, nw, nh);
         for (int i = 3; i < outp.Length; i += 4) outp[i] = 255; // portraits are opaque
         return outp;
+    }
+
+    /// <summary>
+    /// Builds a Character Select style portrait (head and shoulders, nw x nh, opaque) from full-body standing art
+    /// with a transparent background: finds the figure, centers on the head, and composites over a dark gradient.
+    /// </summary>
+    public static byte[] PortraitFromStandingArt(byte[] bgra, int w, int h, int nw, int nh)
+    {
+        int x0 = w, y0 = h, x1 = -1, y1 = -1;
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+                if (bgra[(y * w + x) * 4 + 3] > 8)
+                {
+                    if (x < x0) x0 = x;
+                    if (x > x1) x1 = x;
+                    if (y < y0) y0 = y;
+                    if (y > y1) y1 = y;
+                }
+        if (x1 < 0) return CoverResize(bgra, w, h, nw, nh);
+        int bh = y1 - y0 + 1;
+
+        // Head center = centroid of the figure's top 18%.
+        long sum = 0, n = 0;
+        int headRows = Math.Max(1, (int)(bh * 0.18));
+        for (int y = y0; y < y0 + headRows; y++)
+            for (int x = 0; x < w; x++)
+                if (bgra[(y * w + x) * 4 + 3] > 8) { sum += x; n++; }
+        int cx = n > 0 ? (int)(sum / n) : (x0 + x1) / 2;
+
+        double aspect = (double)nw / nh;
+        int cw = Math.Min(w, Math.Max(16, (int)Math.Round(bh * 0.55)));
+        int ch = Math.Min(h, Math.Max(16, (int)Math.Round(cw / aspect)));
+        cw = Math.Min(cw, (int)Math.Round(ch * aspect));
+        int left = Math.Clamp(cx - cw / 2, 0, w - cw);
+        int top = Math.Clamp(y0 - (int)(ch * 0.04), 0, h - ch);
+        byte[] crop = Crop(bgra, w, left, top, cw, ch, out _, out _);
+
+        // Composite over a dark vertical gradient (portrait tiles are opaque).
+        for (int y = 0; y < ch; y++)
+        {
+            double g = ch > 1 ? (double)y / (ch - 1) : 0;
+            double bgB = 85 * (1 - g) + 35 * g, bgG = 45 * (1 - g) + 18 * g, bgR = 70 * (1 - g) + 25 * g;
+            for (int x = 0; x < cw; x++)
+            {
+                int o = (y * cw + x) * 4;
+                double a = crop[o + 3] / 255.0;
+                crop[o] = (byte)Math.Round(crop[o] * a + bgB * (1 - a));
+                crop[o + 1] = (byte)Math.Round(crop[o + 1] * a + bgG * (1 - a));
+                crop[o + 2] = (byte)Math.Round(crop[o + 2] * a + bgR * (1 - a));
+                crop[o + 3] = 255;
+            }
+        }
+        return Resize(crop, cw, ch, nw, nh);
     }
 
     /// <summary>Loads an image file (PNG/JPG/BMP) as BGRA8.</summary>

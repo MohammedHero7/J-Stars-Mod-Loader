@@ -162,45 +162,64 @@ public static class AddonUiMerger
             string dstName = $"_rgb8_256_chara_ico_{CharTextureBase + slot}.png";
             try
             {
-                byte[]? bgra = null;
-                int w = 0, h = 0;
+                // Portrait sources, best first. Each yields a finished tw x th image (computed after the template).
+                Func<int, int, byte[]>? make = null;
                 string from = "";
 
                 string? image = PortraitImageNames.Select(n => Path.Combine(mod.FolderPath, n)).FirstOrDefault(File.Exists);
                 if (image != null)
                 {
-                    bgra = Ps4Texture.LoadImageBgra(image, out w, out h);
+                    byte[] px = Ps4Texture.LoadImageBgra(image, out int iw, out int ih);
+                    make = (tw, th) => Ps4Texture.CoverResize(px, iw, ih, tw, th);
                     from = Path.GetFileName(image);
                 }
                 else
                 {
-                    // Texture sources, best first: the mod's own character_img pack, then its 256 icon pack.
-                    var candidates = new List<(string MKey, string VKey)>
+                    var candidates = new List<(string MKey, string VKey, string Tex, bool StandingArt)>
                     {
-                        (CharacterImgM.ToLowerInvariant(), CharacterImgV.ToLowerInvariant()),
+                        (CharacterImgM.ToLowerInvariant(), CharacterImgV.ToLowerInvariant(), srcName, false),
+                        ($"progress/mainmode/chartachi/mainmode_chartachi_{baseId:000}_00_all_m.pak",
+                         $"progress/mainmode/chartachi/mainmode_chartachi_{baseId:000}_00_all_v.pak",
+                         $"chara_tachi_{baseId:000}_00.png", true),
                         ($"progress/common/chara_256_ico/_rgb8_256_chara_ico_{baseId:000}_all_m.pak",
-                         $"progress/common/chara_256_ico/_rgb8_256_chara_ico_{baseId:000}_all_v.pak"),
+                         $"progress/common/chara_256_ico/_rgb8_256_chara_ico_{baseId:000}_all_v.pak", srcName, false),
                     };
-                    foreach (var (mKey, vKey) in candidates)
+                    foreach (var (mKey, vKey, texName, standing) in candidates)
                     {
                         var vFile = FindFile(mod, vKey);
                         if (vFile == null) continue;
-                        byte[] srcV = File.ReadAllBytes(vFile.SourceFullPath);
-                        var modM = FindFile(mod, mKey);
-                        byte[] srcM = modM != null ? File.ReadAllBytes(modM.SourceFullPath)
-                            : ReadBase(mKey, out _) ?? throw new FileNotFoundException($"{mKey} not found in mod or game CPKs.");
-                        var src = SrdPack.FindTexture(srcM, srcV, srcName)
-                                  ?? throw new InvalidDataException($"{srcName} not found in the mod's {Path.GetFileName(vFile.SourceFullPath)}");
-                        var res = SrdPack.TextureResource(src.Srd, srcName)
-                                  ?? throw new InvalidDataException($"{srcName} has an unsupported resource layout");
-                        bgra = Ps4Texture.DecodeToBgra(res.Header, src.Srdv.AsSpan(res.Offset, res.Size).ToArray(), out w, out h);
-                        from = Path.GetFileName(vFile.SourceFullPath);
-                        break;
+                        try
+                        {
+                            byte[] srcV = File.ReadAllBytes(vFile.SourceFullPath);
+                            var modM = FindFile(mod, mKey);
+                            byte[] srcM = modM != null ? File.ReadAllBytes(modM.SourceFullPath)
+                                : ReadBase(mKey, out _) ?? throw new FileNotFoundException($"{mKey} not found in mod or game CPKs.");
+                            var src = SrdPack.FindTexture(srcM, srcV, texName)
+                                      ?? throw new InvalidDataException($"{texName} not found");
+                            var res = SrdPack.TextureResource(src.Srd, texName)
+                                      ?? throw new InvalidDataException($"{texName} has an unsupported resource layout");
+                            byte[] px = Ps4Texture.DecodeToBgra(res.Header, src.Srdv.AsSpan(res.Offset, res.Size).ToArray(), out int iw, out int ih);
+                            if (standing)
+                            {
+                                make = (tw, th) => Ps4Texture.PortraitFromStandingArt(px, iw, ih, tw, th);
+                            }
+                            else
+                            {
+                                byte[] vis = Ps4Texture.CropToOpaque(px, iw, ih, out int vw, out int vh);
+                                make = (tw, th) => Ps4Texture.CoverResize(vis, vw, vh, tw, th);
+                            }
+                            from = $"{Path.GetFileName(vFile.SourceFullPath)} ({iw}x{ih})";
+                            break;
+                        }
+                        catch (Exception ex)
+                        {
+                            result.Messages.Add($"WARNING: '{mod.Name}': could not read {Path.GetFileName(vFile.SourceFullPath)} for the portrait: {ex.Message}");
+                        }
                     }
                 }
-                if (bgra == null)
+                if (make == null)
                 {
-                    result.Messages.Add($"'{mod.Name}' has no portrait (portrait.png, progress_character_img_ALL_v.pak or _rgb8_256_chara_ico_{baseId:000}_ALL_v.pak); Character Select will show the base character's portrait.");
+                    result.Messages.Add($"'{mod.Name}' has no portrait source (portrait.png, character_img, chartachi standing art or 256 icon pack); Character Select will show the base character's portrait.");
                     continue;
                 }
 
@@ -219,10 +238,7 @@ public static class AddonUiMerger
                 var (tw, th, tfmt, tlayout) = Ps4Texture.ReadHeader(tres.Header);
                 if (tfmt != 0x01 || tlayout != 0)
                     throw new InvalidDataException($"unexpected vanilla portrait format 0x{tfmt:x2}/layout {tlayout}");
-                // Icons often carry transparent padding (Goku Black's 205x176 icon is only drawn in its left 176 px):
-                // crop to the visible art, then fill the tile without stretching.
-                byte[] visible = Ps4Texture.CropToOpaque(bgra, w, h, out int vw, out int vh);
-                byte[] encoded = Ps4Texture.EncodeBgraLayout0(Ps4Texture.CoverResize(visible, vw, vh, tw, th), tw, th);
+                byte[] encoded = Ps4Texture.EncodeBgraLayout0(make(tw, th), tw, th);
                 if (encoded.Length != tres.Size)
                     throw new InvalidDataException($"encoded portrait is {encoded.Length} bytes, vanilla slot is {tres.Size}");
                 byte[] patched = (byte[])portraitPack.Srdv.Clone();
@@ -232,7 +248,7 @@ public static class AddonUiMerger
                 (uiSrd, uiSrdv) = SrdPack.CopyTexture(portraitPack.Srd, patched, templateName, uiSrd!, uiSrdv!, dstName, portraitPack.Srd);
                 changed = true;
                 result.CharsWithPortrait.Add(mod.FolderName);
-                result.Messages.Add($"Character Select portrait for '{mod.Name}' added as {dstName} (from {from}, {w}x{h}, visible {vw}x{vh} -> {tw}x{th}).");
+                result.Messages.Add($"Character Select portrait for '{mod.Name}' added as {dstName} (from {from} -> {tw}x{th}).");
             }
             catch (Exception ex)
             {
