@@ -179,6 +179,126 @@ public static class SrdPack
         return outp;
     }
 
+    /// <summary>
+    /// Compresses data into a $CMP container of independent 0x3c00-byte $CL0 (LZ) blocks, falling back to
+    /// stored $CR0 for a full block that does not shrink. The game reads packs into fixed-size buffers sized
+    /// for the vanilla files, so merged packs must stay compressed (stored/padded output overflowed them).
+    /// </summary>
+    public static byte[] Compress(byte[] data)
+    {
+        const int BL = 0x3c00;
+        var body = new MemoryStream(data.Length / 2 + 64);
+        int maxBlock = 0;
+        for (int i = 0; i < data.Length; i += BL)
+        {
+            int len = Math.Min(BL, data.Length - i);
+            byte[] lz = LzCompress(data, i, len);
+            byte[] hdr = new byte[16];
+            if (lz.Length >= len && len == BL)
+            {
+                Encoding.ASCII.GetBytes("$CR0").CopyTo(hdr, 0);
+                BinaryPrimitives.WriteUInt32BigEndian(hdr.AsSpan(4), (uint)len);
+                BinaryPrimitives.WriteUInt32BigEndian(hdr.AsSpan(8), (uint)(len + 16));
+                body.Write(hdr);
+                body.Write(data, i, len);
+                maxBlock = Math.Max(maxBlock, len + 16);
+            }
+            else
+            {
+                Encoding.ASCII.GetBytes("$CL0").CopyTo(hdr, 0);
+                BinaryPrimitives.WriteUInt32BigEndian(hdr.AsSpan(4), (uint)len);
+                BinaryPrimitives.WriteUInt32BigEndian(hdr.AsSpan(8), (uint)(lz.Length + 16));
+                body.Write(hdr);
+                body.Write(lz);
+                maxBlock = Math.Max(maxBlock, lz.Length + 16);
+            }
+        }
+        uint comp = (uint)(body.Length + 0x20 - 0x14);
+        var outp = new byte[0x20 + body.Length];
+        Encoding.ASCII.GetBytes("$CMP").CopyTo(outp, 0);
+        BinaryPrimitives.WriteUInt32BigEndian(outp.AsSpan(4), comp);
+        BinaryPrimitives.WriteUInt32BigEndian(outp.AsSpan(16), (uint)data.Length);
+        BinaryPrimitives.WriteUInt32BigEndian(outp.AsSpan(20), comp);
+        if (data.Length > BL)
+        {
+            BinaryPrimitives.WriteUInt32BigEndian(outp.AsSpan(24), (uint)maxBlock);
+            BinaryPrimitives.WriteUInt32BigEndian(outp.AsSpan(28), 0xf0000);
+        }
+        body.ToArray().CopyTo(outp, 0x20);
+        return outp;
+    }
+
+    // $CL0 token format: even byte t -> (t>>1) literals follow (max 127);
+    // odd byte t + next byte b -> copy (t>>1)&0x1f bytes from distance ((t>>6)<<8)|b (max 1023).
+    private static byte[] LzCompress(byte[] src, int start, int len)
+    {
+        const int MaxDist = 0x3ff, MaxLen = 31, MinLen = 3, MaxLit = 127, HashSize = 1 << 12, MaxChain = 48;
+        var outp = new MemoryStream(len + len / 64 + 16);
+        var head = new int[HashSize];
+        Array.Fill(head, -1);
+        var prev = new int[len];
+        int end = start + len;
+        int litStart = 0, litCount = 0;
+
+        void FlushLiterals()
+        {
+            while (litCount > 0)
+            {
+                int c = Math.Min(litCount, MaxLit);
+                outp.WriteByte((byte)(c << 1));
+                outp.Write(src, start + litStart, c);
+                litStart += c;
+                litCount -= c;
+            }
+        }
+        int Hash(int pos) => ((src[pos] << 8) ^ (src[pos + 1] << 4) ^ src[pos + 2]) & (HashSize - 1);
+        void Insert(int rel)
+        {
+            if (start + rel + 2 >= end) return;
+            int h = Hash(start + rel);
+            prev[rel] = head[h];
+            head[h] = rel;
+        }
+
+        int r = 0;
+        while (r < len)
+        {
+            int bestLen = 0, bestDist = 0;
+            if (start + r + 2 < end)
+            {
+                int cand = head[Hash(start + r)];
+                int chain = 0;
+                int limit = Math.Min(MaxLen, len - r);
+                while (cand >= 0 && r - cand <= MaxDist && chain++ < MaxChain)
+                {
+                    int l = 0;
+                    while (l < limit && src[start + cand + l] == src[start + r + l]) l++;
+                    if (l > bestLen) { bestLen = l; bestDist = r - cand; if (l == limit) break; }
+                    cand = prev[cand];
+                }
+            }
+            if (bestLen >= MinLen)
+            {
+                if (litCount == 0) litStart = r;
+                FlushLiterals();
+                outp.WriteByte((byte)(1 | (bestLen << 1) | ((bestDist >> 8) << 6)));
+                outp.WriteByte((byte)(bestDist & 0xff));
+                for (int k = 0; k < bestLen; k++) Insert(r + k);
+                r += bestLen;
+                litStart = r;
+            }
+            else
+            {
+                if (litCount == 0) litStart = r;
+                litCount++;
+                Insert(r);
+                r++;
+            }
+        }
+        FlushLiterals();
+        return outp.ToArray();
+    }
+
     // ---------------------------------------------------------------------------------------------
     // KPTS ("STPK") archive
     // ---------------------------------------------------------------------------------------------
@@ -524,6 +644,6 @@ public static class SrdPack
             e.Data = Rebuild(e.Data, path, depth + 1, leaf);
             result = WriteStpk(pk);
         }
-        return wasCmp ? WrapStored(result) : result;
+        return wasCmp ? Compress(result) : result;
     }
 }

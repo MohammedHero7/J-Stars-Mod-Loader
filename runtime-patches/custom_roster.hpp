@@ -178,10 +178,64 @@ inline void __attribute__((sysv_abi)) DynamicPacketInitHook(void* app, void* cfg
     reinterpret_cast<Native>(dynamic_packet_init_hook.Original())(app, cfg);
 }
 
+// Shared UI packs are loaded (decompressed) into fixed slot buffers sized exactly for the vanilla files.
+// The Mod Loader appends Add-on textures to some of them, so grow exactly those buffers to fit the deployed file.
+struct PackBuffer {
+    int mem_type;
+    int slot;
+    uint32_t vanilla_size;
+    uint32_t align;
+    const char* rel; // under data/PS4/
+    uint32_t needed{0};
+};
+inline PackBuffer pack_buffers[] = {
+    {1, 1, 0xd36000u, 0x1000u, "progress/character_img/progress_character_img_ALL_v.pak"},
+    {0, 0, 0x2800u,   0x40u,   "progress/character_img/progress_character_img_ALL_m.pak"},
+    {0, 0, 0x8000u,   0x40u,   "progress/character_img/progress_character_img_ALL_m.pak"},
+    {1, 3, 0x299000u, 0x1000u, "progress/map_select/progress_scene_map_select_US_v.pak"},
+    {0, 2, 0x5800u,   0x40u,   "progress/map_select/progress_scene_map_select_US_m.pak"},
+};
+
+// Decompressed size of a deployed pack ($CMP header) or its raw size; 0 when absent.
+inline uint32_t DeployedPackSize(const fs::path& file) {
+    std::error_code ec;
+    if (!fs::is_regular_file(file, ec)) return 0;
+    std::ifstream f(file, std::ios::binary);
+    unsigned char h[0x20]{};
+    if (!f.read(reinterpret_cast<char*>(h), sizeof(h))) return static_cast<uint32_t>(fs::file_size(file, ec));
+    if (std::memcmp(h, "$CMP", 4) == 0) {
+        return (uint32_t{h[16]} << 24) | (uint32_t{h[17]} << 16) | (uint32_t{h[18]} << 8) | uint32_t{h[19]};
+    }
+    return static_cast<uint32_t>(fs::file_size(file, ec));
+}
+
+inline void ScanPackBuffers(const fs::path& game_folder) {
+    for (auto& b : pack_buffers) {
+        b.needed = DeployedPackSize(game_folder / "data" / "PS4" / fs::u8path(b.rel));
+        if (b.needed > b.vanilla_size) {
+            std::printf("JSTARS_CUSTOM_ROSTER pack_buffer '%s' needs 0x%x (vanilla buffer 0x%x)\n",
+                        b.rel, b.needed, b.vanilla_size);
+            std::fflush(stdout);
+        }
+    }
+}
+
 inline void __attribute__((sysv_abi)) AllocSlotBlockHook(
     void* loader, int mem_type, int slot_idx, uint32_t size, uint32_t align) {
     using Native = void(__attribute__((sysv_abi))*)(void*, int, int, uint32_t, uint32_t);
     uint32_t expanded = size;
+    for (const auto& b : pack_buffers) {
+        if (b.mem_type == mem_type && b.slot == slot_idx && b.vanilla_size == size && b.align == align &&
+            b.needed > size) {
+            expanded = (b.needed + 0x1000u + 0xfffu) & ~0xfffu;
+            std::printf("JSTARS_MEM_EXPAND pack_buffer '%s' type=%d slot=%d 0x%x -> 0x%x\n",
+                        b.rel, mem_type, slot_idx, size, expanded);
+            std::fflush(stdout);
+            reinterpret_cast<void(__attribute__((sysv_abi))*)(void*, int, int, uint32_t, uint32_t)>(
+                alloc_slot_block_hook.Original())(loader, mem_type, slot_idx, expanded, align);
+            return;
+        }
+    }
     if (loader && size > 0) {
         const int pool_id = JStarsMotionProbe::Field<int>(loader, 0x20);
         if (pool_id >= 16 && pool_id <= 21) {
@@ -403,6 +457,7 @@ inline bool Load(const fs::path& game_folder) {
         }
 
         loaded = !characters.empty() || !maps.empty();
+        ScanPackBuffers(game_folder);
         std::printf("JSTARS_CUSTOM_ROSTER loaded characters=%zu maps=%zu path=%s\n",
                     characters.size(), maps.size(), manifest_path.string().c_str());
         std::fflush(stdout);
@@ -445,7 +500,19 @@ inline int ResolveCustomPortraitId(void* container, int custom_idx) {
     if (tid < 0 || !container) return -1;
     char name[64];
     std::snprintf(name, sizeof(name), "_rgb8_256_chara_ico_%03d.png", tid);
-    return FindUiTexture(container, name) ? tid : -1;
+    const bool found = FindUiTexture(container, name) != nullptr;
+    // Log once per (container, texture, result) change so a test run shows whether the merged portrait exists.
+    static void* last_container = nullptr;
+    static int last_tid = -1;
+    static int last_found = -1;
+    if (container != last_container || tid != last_tid || static_cast<int>(found) != last_found) {
+        last_container = container;
+        last_tid = tid;
+        last_found = found;
+        std::printf("JSTARS_CUSTOM_ROSTER portrait lookup '%s' container=%p found=%d\n", name, container, found ? 1 : 0);
+        std::fflush(stdout);
+    }
+    return found ? tid : -1;
 }
 
 // ---------------------------------------------------------------------------
@@ -905,6 +972,13 @@ inline void ApplyCustomStageThumb(void* panel, int map_idx) {
         std::snprintf(name, sizeof(name), part.fmt, tex_id);
         void* tex = FindUiTexture(pack, name);
         if (tex) reinterpret_cast<SetWidgetTexFn>(base + 0x200880)(widget, tex);
+        static int logged_found[2] = {-1, -1};
+        const int part_idx = (&part == &parts[0]) ? 0 : 1;
+        if (logged_found[part_idx] != (tex ? 1 : 0)) {
+            logged_found[part_idx] = tex ? 1 : 0;
+            std::printf("JSTARS_CUSTOM_ROSTER stage_thumb '%s' found=%d\n", name, tex ? 1 : 0);
+            std::fflush(stdout);
+        }
     }
 }
 
