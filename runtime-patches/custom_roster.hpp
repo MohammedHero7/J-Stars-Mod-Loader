@@ -192,8 +192,6 @@ inline PackBuffer pack_buffers[] = {
     {1, 1, 0xd36000u, 0x1000u, "progress/character_img/progress_character_img_ALL_v.pak"},
     {0, 0, 0x2800u,   0x40u,   "progress/character_img/progress_character_img_ALL_m.pak"},
     {0, 0, 0x8000u,   0x40u,   "progress/character_img/progress_character_img_ALL_m.pak"},
-    {1, 3, 0x299000u, 0x1000u, "progress/map_select/progress_scene_map_select_US_v.pak"},
-    {0, 2, 0x5800u,   0x40u,   "progress/map_select/progress_scene_map_select_US_m.pak"},
 };
 
 // Decompressed size of a deployed pack ($CMP header) or its raw size; 0 when absent.
@@ -487,6 +485,36 @@ inline void* PanelUi(void* panel) {
 inline void* FindUiTexture(void* container, const char* name) {
     if (!base || !container || !name) return nullptr;
     return reinterpret_cast<FindTextureFn>(base + 0x3376a0)(container, name);
+}
+
+// Texture set over the resident progress_character_img_ALL pack (where the Mod Loader merges every Add-on UI
+// texture, including Stage Select previews). Built once, the same way Character Select builds its portrait set
+// (0x109d4c): loader = progress_manager(0x7f2b98)->loaders[8] (+0x90), SRD = slot 0 entry 0, SRDV = slot 1 entry 0.
+inline void* resident_ui_set = nullptr;
+
+inline void* ResidentUiSet() {
+    if (resident_ui_set || !base) return resident_ui_set;
+    void* mgr = *reinterpret_cast<void**>(base + 0x7f2b98);
+    if (!mgr) return nullptr;
+    void* loader = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(mgr) + 0x90);
+    if (!loader) return nullptr;
+    using SlotDataFn = void*(__attribute__((sysv_abi))*)(void*, int, int);
+    void* srd = reinterpret_cast<SlotDataFn>(base + 0x2940b0)(loader, 0, 0);
+    void* srdv = reinterpret_cast<SlotDataFn>(base + 0x2940b0)(loader, 1, 0);
+    if (!srd || !srdv || std::memcmp(srd, "$CFH", 4) != 0) return nullptr;
+    using NewFn = void*(__attribute__((sysv_abi))*)(size_t);
+    using CtorFn = void(__attribute__((sysv_abi))*)(void*);
+    using AllocatorFn = void*(__attribute__((sysv_abi))*)();
+    using BuildFn = void(__attribute__((sysv_abi))*)(void*, void*, void*, void*, void*);
+    void* set = reinterpret_cast<NewFn>(base + 0x3e8fb0)(0x58);
+    if (!set) return nullptr;
+    reinterpret_cast<CtorFn>(base + 0x336560)(set);
+    void* alloc = reinterpret_cast<AllocatorFn>(base + 0x336180)();
+    reinterpret_cast<BuildFn>(base + 0x336730)(set, srd, nullptr, srdv, alloc);
+    resident_ui_set = set;
+    std::printf("JSTARS_CUSTOM_ROSTER resident_ui_set built %p\n", set);
+    std::fflush(stdout);
+    return resident_ui_set;
 }
 
 inline int CustomCharTextureId(int custom_idx) {
@@ -971,6 +999,7 @@ inline void ApplyCustomStageThumb(void* panel, int map_idx) {
         char name[64];
         std::snprintf(name, sizeof(name), part.fmt, tex_id);
         void* tex = FindUiTexture(pack, name);
+        if (!tex) tex = FindUiTexture(ResidentUiSet(), name);
         if (tex) reinterpret_cast<SetWidgetTexFn>(base + 0x200880)(widget, tex);
         static int logged_found[2] = {-1, -1};
         const int part_idx = (&part == &parts[0]) ? 0 : 1;

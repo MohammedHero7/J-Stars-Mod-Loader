@@ -493,6 +493,27 @@ public static class SrdPack
         if (resCount <= 0 || nameOff < 0x10 + 16 * resCount || nameOff > rsiData.Length)
             throw new InvalidDataException($"Unsupported $RSI layout for '{sourceName}'.");
 
+        // Use the destination pack's own $RSI header conventions (resource kind byte, flags, per-resource
+        // alignment word). Textures copied from a different pack type (e.g. a 256 icon pack: header 00 05 08 01)
+        // are otherwise not registered by the destination's texture set and lookups for them fail.
+        byte[]? template = null;
+        foreach (var b in Blocks(dstSrd, 0, dstSrd.Length))
+        {
+            if (b.Tag != "$TXR") continue;
+            if (FirstRsi(dstSrd, b) is { } tr && tr.DataLen >= 0x20)
+            {
+                template = dstSrd.AsSpan(tr.DataStart, Math.Min(tr.DataLen, 0x20)).ToArray();
+                break;
+            }
+        }
+        if (template != null)
+        {
+            Buffer.BlockCopy(template, 0, rsiData, 0, 3); // keep our own resource count (byte 3)
+            Buffer.BlockCopy(template, 4, rsiData, 4, 8);
+            for (int i = 0; i < resCount; i++)
+                Buffer.BlockCopy(template, 0x18, rsiData, 0x10 + 16 * i + 8, 8);
+        }
+
         var newSrdv = new MemoryStream();
         newSrdv.Write(dstSrdv);
         for (int i = 0; i < resCount; i++)

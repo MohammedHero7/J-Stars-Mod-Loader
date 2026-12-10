@@ -10,12 +10,12 @@ namespace JStarsModLoader.Core;
 /// Builds merged copies of the game's shared UI packs so Add-on Maps and Add-on Characters get their own,
 /// uniquely named textures that are present from the very first time the menu opens:
 ///
-///   Stage Select (progress/map_select/progress_scene_map_select_{REGION}_m/_v.pak)
-///     + 512_256_map_ico_{100 + ui_slot}.png            (stage preview)
+///   progress/character_img/progress_character_img_ALL_m/_v.pak (resident, loaded at boot):
+///     + _rgb8_256_chara_ico_{1000 + ui_slot}.png        (Character Select grid / seat portrait)
+///     + 512_256_map_ico_{100 + ui_slot}.png            (Stage Select preview)
 ///     + _rgb8_512_256_map_ico_tx_{100 + ui_slot}.png    (series logo shown on the preview)
 ///
-///   Character Select portraits (progress/character_img/progress_character_img_ALL_m/_v.pak, loaded at boot)
-///     + _rgb8_256_chara_ico_{1000 + ui_slot}.png        (grid tile portrait)
+/// The Stage Select pack itself is left vanilla (its buffer region has no room to grow).
 ///
 /// Vanilla textures are never modified, so vanilla stages/characters keep their own images.
 /// The Mod-Enabled runtime looks these names up and falls back to the base map/character image when missing.
@@ -84,133 +84,113 @@ public static class AddonUiMerger
             result.Files[targetRel] = path;
         }
 
+        // Every Add-on UI texture goes into the resident progress_character_img_ALL pack. Its memory region has
+        // room to grow (the runtime enlarges its slot buffer to fit), while the Stage Select pack sits in a region
+        // sized exactly for the vanilla file, so growing it corrupted memory and crashed at battle start.
+        byte[]? dstM = null, dstV = null;
+        string dstMRel = CharacterImgM, dstVRel = CharacterImgV;
+        bool changed = false;
+
+        void EnsureDest()
+        {
+            if (dstM != null && dstV != null) return;
+            dstM = ReadBase(CharacterImgM, out dstMRel);
+            dstV = ReadBase(CharacterImgV, out dstVRel);
+            if (dstM == null || dstV == null) throw new FileNotFoundException("progress_character_img_ALL pack not found in game CPKs.");
+        }
+
+        void CopyInto(byte[] srcM, byte[] srcV, string srcName, string dstName)
+        {
+            EnsureDest();
+            var src = SrdPack.FindTexture(srcM, srcV, srcName)
+                      ?? throw new InvalidDataException($"{srcName} not found in the source pack");
+            var at = SrdPack.FindTexture(dstM!, dstV!, "_rgb8_256_chara_ico_000.png")
+                     ?? throw new InvalidDataException($"portrait SRD not found in {CharacterImgM}");
+            var (srd, srdv) = SrdPack.CopyTexture(src.Srd, src.Srdv, srcName, at.Srd, at.Srdv, dstName);
+            (dstM, dstV) = SrdPack.ReplaceAt(dstM!, dstV!, at.Path, srd, srdv);
+            changed = true;
+        }
+
         // ------------------------------------------------------------------ Stage Select previews
-        var mapPacks = new Dictionary<string, (string MRel, string VRel, byte[] M, byte[] V)>(StringComparer.OrdinalIgnoreCase);
         for (int slot = 0; slot < maps.Count; slot++)
         {
             var mod = maps[slot];
             int baseId = mod.Manifest.BaseMapId;
-            bool any = false;
-            foreach (var vFile in mod.Files)
+            var vFile = mod.Files.FirstOrDefault(f => MapSelectV.IsMatch(f.NormalizedTargetKey));
+            if (vFile == null) continue;
+            string region = MapSelectV.Match(vFile.NormalizedTargetKey).Groups[1].Value;
+            string mKey = $"{MapSelectPrefix}{region}_m.pak";
+            try
             {
-                var m = MapSelectV.Match(vFile.NormalizedTargetKey);
-                if (!m.Success) continue;
-                string region = m.Groups[1].Value;
-                string mKey = $"{MapSelectPrefix}{region}_m.pak";
-                string vKey = $"{MapSelectPrefix}{region}_v.pak";
+                byte[] srcV = File.ReadAllBytes(vFile.SourceFullPath);
+                var modM = FindFile(mod, mKey);
+                byte[] srcM = modM != null ? File.ReadAllBytes(modM.SourceFullPath)
+                    : ReadBase(mKey, out _) ?? throw new FileNotFoundException($"{mKey} not found in game CPKs.");
+                CopyInto(srcM, srcV, $"512_256_map_ico_{baseId:000}.png", $"512_256_map_ico_{MapTextureBase + slot}.png");
                 try
                 {
-                    if (!mapPacks.TryGetValue(region, out var dst))
-                    {
-                        byte[]? bm = ReadBase(mKey, out string mRel);
-                        byte[]? bv = ReadBase(vKey, out string vRel);
-                        if (bm == null || bv == null) throw new FileNotFoundException($"Base pack {vKey} not found in game CPKs.");
-                        dst = (mRel, vRel, bm, bv);
-                    }
-
-                    byte[] srcV = File.ReadAllBytes(vFile.SourceFullPath);
-                    var modM = FindFile(mod, mKey);
-                    byte[] srcM = modM != null ? File.ReadAllBytes(modM.SourceFullPath) : (ReadBase(mKey, out _) ?? dst.M);
-
-                    var pairs = new (string Src, string Dst)[]
-                    {
-                        ($"512_256_map_ico_{baseId:000}.png", $"512_256_map_ico_{MapTextureBase + slot}.png"),
-                        ($"_rgb8_512_256_map_ico_tx_{baseId:000}.png", $"_rgb8_512_256_map_ico_tx_{MapTextureBase + slot}.png"),
-                    };
-                    var newM = dst.M;
-                    var newV = dst.V;
-                    int copied = 0;
-                    foreach (var (srcName, dstName) in pairs)
-                    {
-                        var src = SrdPack.FindTexture(srcM, srcV, srcName);
-                        var at = SrdPack.FindTexture(newM, newV, $"512_256_map_ico_{baseId:000}.png")
-                                 ?? SrdPack.FindTexture(newM, newV, srcName);
-                        if (src == null || at == null) continue;
-                        var (srd, srdv) = SrdPack.CopyTexture(src.Srd, src.Srdv, srcName, at.Srd, at.Srdv, dstName);
-                        (newM, newV) = SrdPack.ReplaceAt(newM, newV, at.Path, srd, srdv);
-                        copied++;
-                    }
-                    if (copied == 0) throw new InvalidDataException($"preview texture 512_256_map_ico_{baseId:000}.png not found in the mod's {vKey}");
-                    mapPacks[region] = (dst.MRel, dst.VRel, newM, newV);
-                    any = true;
-                    result.Messages.Add($"Stage Select preview for '{mod.Name}' merged as 512_256_map_ico_{MapTextureBase + slot}.png ({region.ToUpperInvariant()}).");
+                    CopyInto(srcM, srcV, $"_rgb8_512_256_map_ico_tx_{baseId:000}.png", $"_rgb8_512_256_map_ico_tx_{MapTextureBase + slot}.png");
                 }
                 catch (Exception ex)
                 {
-                    result.Messages.Add($"WARNING: Could not merge Stage Select preview for '{mod.Name}': {ex.Message}");
+                    result.Messages.Add($"WARNING: Stage Select logo for '{mod.Name}' not merged: {ex.Message}");
                 }
+                result.MapsWithPreview.Add(mod.FolderName);
+                result.Messages.Add($"Stage Select preview for '{mod.Name}' merged as 512_256_map_ico_{MapTextureBase + slot}.png.");
             }
-            if (any) result.MapsWithPreview.Add(mod.FolderName);
-        }
-        foreach (var (_, pack) in mapPacks)
-        {
-            Save(pack.MRel, pack.M);
-            Save(pack.VRel, pack.V);
+            catch (Exception ex)
+            {
+                result.Messages.Add($"WARNING: Could not merge Stage Select preview for '{mod.Name}': {ex.Message}");
+            }
         }
 
         // ------------------------------------------------------------------ Character Select portraits
-        if (chars.Count > 0)
+        for (int slot = 0; slot < chars.Count; slot++)
         {
-            byte[]? dstM = null, dstV = null;
-            string dstMRel = CharacterImgM, dstVRel = CharacterImgV;
-            for (int slot = 0; slot < chars.Count; slot++)
+            var mod = chars[slot];
+            int baseId = mod.Manifest.BaseCharacterId;
+            string srcName = $"_rgb8_256_chara_ico_{baseId:000}.png";
+            string dstName = $"_rgb8_256_chara_ico_{CharTextureBase + slot}.png";
+
+            // Portrait sources, best first: the mod's own character_img pack, then its 256 icon pack.
+            var candidates = new List<(string MKey, string VKey)>
             {
-                var mod = chars[slot];
-                int baseId = mod.Manifest.BaseCharacterId;
-                string srcName = $"_rgb8_256_chara_ico_{baseId:000}.png";
-                string dstName = $"_rgb8_256_chara_ico_{CharTextureBase + slot}.png";
-
-                // Portrait sources, best first: the mod's own character_img pack, then its 256 icon pack.
-                var candidates = new List<(string MKey, string VKey)>
+                (CharacterImgM.ToLowerInvariant(), CharacterImgV.ToLowerInvariant()),
+                ($"progress/common/chara_256_ico/_rgb8_256_chara_ico_{baseId:000}_all_m.pak",
+                 $"progress/common/chara_256_ico/_rgb8_256_chara_ico_{baseId:000}_all_v.pak"),
+            };
+            bool tried = false;
+            foreach (var (mKey, vKey) in candidates)
+            {
+                var vFile = FindFile(mod, vKey);
+                if (vFile == null) continue;
+                tried = true;
+                try
                 {
-                    (CharacterImgM.ToLowerInvariant(), CharacterImgV.ToLowerInvariant()),
-                    ($"progress/common/chara_256_ico/_rgb8_256_chara_ico_{baseId:000}_all_m.pak",
-                     $"progress/common/chara_256_ico/_rgb8_256_chara_ico_{baseId:000}_all_v.pak"),
-                };
-                bool done = false;
-                foreach (var (mKey, vKey) in candidates)
-                {
-                    var vFile = FindFile(mod, vKey);
-                    if (vFile == null) continue;
-                    try
-                    {
-                        if (dstM == null || dstV == null)
-                        {
-                            dstM = ReadBase(CharacterImgM, out dstMRel);
-                            dstV = ReadBase(CharacterImgV, out dstVRel);
-                            if (dstM == null || dstV == null) throw new FileNotFoundException("progress_character_img_ALL pack not found in game CPKs.");
-                        }
-                        byte[] srcV = File.ReadAllBytes(vFile.SourceFullPath);
-                        var modM = FindFile(mod, mKey);
-                        byte[]? srcM = modM != null ? File.ReadAllBytes(modM.SourceFullPath) : ReadBase(mKey, out _);
-                        if (srcM == null) throw new FileNotFoundException($"{mKey} not found in mod or game CPKs.");
-
-                        var src = SrdPack.FindTexture(srcM, srcV, srcName)
-                                  ?? throw new InvalidDataException($"{srcName} not found in the mod's {Path.GetFileName(vFile.SourceFullPath)}");
-                        var at = SrdPack.FindTexture(dstM, dstV, srcName)
-                                 ?? throw new InvalidDataException($"{srcName} not found in {CharacterImgM}");
-                        var (srd, srdv) = SrdPack.CopyTexture(src.Srd, src.Srdv, srcName, at.Srd, at.Srdv, dstName);
-                        (dstM, dstV) = SrdPack.ReplaceAt(dstM, dstV, at.Path, srd, srdv);
-                        result.CharsWithPortrait.Add(mod.FolderName);
-                        result.Messages.Add($"Character Select portrait for '{mod.Name}' merged as {dstName} (from {Path.GetFileName(vFile.SourceFullPath)}).");
-                        done = true;
-                        break;
-                    }
-                    catch (Exception ex)
-                    {
-                        result.Messages.Add($"WARNING: Could not merge Character Select portrait for '{mod.Name}' from {Path.GetFileName(vFile.SourceFullPath)}: {ex.Message}");
-                    }
+                    byte[] srcV = File.ReadAllBytes(vFile.SourceFullPath);
+                    var modM = FindFile(mod, mKey);
+                    byte[] srcM = modM != null ? File.ReadAllBytes(modM.SourceFullPath)
+                        : ReadBase(mKey, out _) ?? throw new FileNotFoundException($"{mKey} not found in mod or game CPKs.");
+                    CopyInto(srcM, srcV, srcName, dstName);
+                    result.CharsWithPortrait.Add(mod.FolderName);
+                    result.Messages.Add($"Character Select portrait for '{mod.Name}' merged as {dstName} (from {Path.GetFileName(vFile.SourceFullPath)}).");
+                    break;
                 }
-                if (!done && !result.Messages.Any(m => m.Contains($"'{mod.Name}'", StringComparison.Ordinal)))
+                catch (Exception ex)
                 {
-                    result.Messages.Add($"'{mod.Name}' has no portrait pack (progress_character_img_ALL_v.pak or _rgb8_256_chara_ico_{baseId:000}_ALL_v.pak); Character Select will show the base character's portrait.");
+                    result.Messages.Add($"WARNING: Could not merge Character Select portrait for '{mod.Name}' from {Path.GetFileName(vFile.SourceFullPath)}: {ex.Message}");
                 }
             }
-            if (dstM != null && dstV != null && result.CharsWithPortrait.Count > 0)
+            if (!tried)
             {
-                Save(dstMRel, dstM);
-                Save(dstVRel, dstV);
+                result.Messages.Add($"'{mod.Name}' has no portrait pack (progress_character_img_ALL_v.pak or _rgb8_256_chara_ico_{baseId:000}_ALL_v.pak); Character Select will show the base character's portrait.");
             }
+        }
+
+        if (changed && dstM != null && dstV != null)
+        {
+            Save(dstMRel, dstM);
+            Save(dstVRel, dstV);
         }
 
         return result;
