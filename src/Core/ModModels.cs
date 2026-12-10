@@ -318,6 +318,10 @@ public sealed class CustomRosterCharacter
     [JsonPropertyName("base_character_id")]
     public int BaseCharacterId { get; set; }
 
+    /// <summary>Index used for this add-on's merged UI textures (portrait: _rgb8_256_chara_ico_{1000 + ui_slot}.png).</summary>
+    [JsonPropertyName("ui_slot")]
+    public int UiSlot { get; set; }
+
     [JsonPropertyName("files")]
     public Dictionary<string, string> Files { get; set; } = new();
 }
@@ -335,6 +339,10 @@ public sealed class CustomRosterMap
 
     [JsonPropertyName("base_map_id")]
     public int BaseMapId { get; set; }
+
+    /// <summary>Index used for this add-on's merged Stage Select textures (512_256_map_ico_{100 + ui_slot}.png).</summary>
+    [JsonPropertyName("ui_slot")]
+    public int UiSlot { get; set; }
 
     [JsonPropertyName("files")]
     public Dictionary<string, string> Files { get; set; } = new();

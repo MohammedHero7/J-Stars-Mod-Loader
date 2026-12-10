@@ -19,3 +19,6 @@ backups/
 config.json
 deploy-state.json
 update-repo.txt
+
+# Generated merged UI packs (rebuilt on every Deploy)
+generated/

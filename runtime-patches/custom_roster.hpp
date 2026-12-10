@@ -27,6 +27,12 @@ namespace fs = std::filesystem;
 inline constexpr int CustomCharBaseId = 1000;
 inline constexpr int CustomMapBaseId  = 100;
 inline constexpr int MaxGridCols      = 128;
+// Merged UI texture numbering written by the Mod Loader (see AddonUiMerger.cs):
+//   Character Select portrait  : _rgb8_256_chara_ico_{CustomCharTextureBase + ui_slot}.png  (progress_character_img_ALL)
+//   Stage Select preview/logo  : 512_256_map_ico_{CustomMapTextureBase + ui_slot}.png,
+//                                _rgb8_512_256_map_ico_tx_{CustomMapTextureBase + ui_slot}.png (progress_scene_map_select_*)
+inline constexpr int CustomCharTextureBase = 1000;
+inline constexpr int CustomMapTextureBase  = 100;
 
 struct CustomCharacter {
     std::string id;
@@ -34,6 +40,7 @@ struct CustomCharacter {
     std::u16string name_u16;
     std::string author;
     int base_character_id{0};
+    int ui_slot{0};
     std::unordered_map<std::string, fs::path> files; // normalized rel under data/PS4/ -> host path
 };
 
@@ -43,6 +50,7 @@ struct CustomMap {
     std::u16string name_u16;
     std::string author;
     int base_map_id{0};
+    int ui_slot{0};
     std::unordered_map<std::string, fs::path> files; // normalized rel under data/PS4/ -> host path
 };
 
@@ -55,6 +63,7 @@ inline std::vector<CustomMap> maps;
 // Extended native Character Select grid buffers (4 rows per column)
 inline int grid_custom[MaxGridCols][4]{};
 inline int grid_base[MaxGridCols][4]{};
+inline int grid_icon[MaxGridCols][4]{};   // grid_base, but custom cells use their merged portrait id when present
 inline bool grid_ready{false};
 
 // Live selection state across all 6 battle seats (0..3 playable, 4..5 support)
@@ -93,6 +102,7 @@ inline JStarsTraining::EntryHook confirm_slot_hook;
 inline JStarsTraining::EntryHook portrait_icon_hook;
 inline JStarsTraining::EntryHook series_logo_hook;
 inline JStarsTraining::EntryHook chara_name_hook;
+inline JStarsTraining::EntryHook seat_portrait_hook;
 
 // Per-seat independent battle character loading & Battle HUD name hooks
 inline JStarsTraining::EntryHook load_seat_hook;
@@ -352,6 +362,7 @@ inline bool Load(const fs::path& game_folder) {
                 c.name_u16 = Utf8ToU16(c.name);
                 c.author = item.value("author", "");
                 c.base_character_id = item.value("base_character_id", 0);
+                c.ui_slot = item.value("ui_slot", static_cast<int>(characters.size()));
                 if (item.contains("files") && item["files"].is_object()) {
                     for (auto it = item["files"].begin(); it != item["files"].end(); ++it) {
                         if (!it.value().is_string()) continue;
@@ -375,6 +386,7 @@ inline bool Load(const fs::path& game_folder) {
                 m.name_u16 = Utf8ToU16(m.name);
                 m.author = item.value("author", "");
                 m.base_map_id = item.value("base_map_id", 0);
+                m.ui_slot = item.value("ui_slot", static_cast<int>(maps.size()));
                 if (item.contains("files") && item["files"].is_object()) {
                     for (auto it = item["files"].begin(); it != item["files"].end(); ++it) {
                         if (!it.value().is_string()) continue;
@@ -399,6 +411,41 @@ inline bool Load(const fs::path& game_folder) {
         std::fprintf(stderr, "JSTARS_CUSTOM_ROSTER error: %s\n", ex.what());
         return false;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Native UI helpers (texture registry lookup & widget texture assignment)
+// ---------------------------------------------------------------------------
+
+using UiGetFn          = void*(__attribute__((sysv_abi))*)(void*);
+using FindWidgetFn     = void*(__attribute__((sysv_abi))*)(void*, int);
+using FindTextureFn    = void*(__attribute__((sysv_abi))*)(void*, const char*);
+using SetWidgetTexFn   = void(__attribute__((sysv_abi))*)(void*, void*);
+
+inline void* PanelUi(void* panel) {
+    if (!panel) return nullptr;
+    const auto vtbl = *reinterpret_cast<uintptr_t*>(panel);
+    return (*reinterpret_cast<UiGetFn*>(vtbl + 0xa8))(panel);
+}
+
+// 0x3376a0: resource set -> texture by name (hash lookup, returns nullptr when missing)
+inline void* FindUiTexture(void* container, const char* name) {
+    if (!base || !container || !name) return nullptr;
+    return reinterpret_cast<FindTextureFn>(base + 0x3376a0)(container, name);
+}
+
+inline int CustomCharTextureId(int custom_idx) {
+    if (custom_idx < 0 || static_cast<size_t>(custom_idx) >= characters.size()) return -1;
+    return CustomCharTextureBase + characters[static_cast<size_t>(custom_idx)].ui_slot;
+}
+
+// Returns the merged portrait id for a custom character if its texture exists in this container, else -1.
+inline int ResolveCustomPortraitId(void* container, int custom_idx) {
+    const int tid = CustomCharTextureId(custom_idx);
+    if (tid < 0 || !container) return -1;
+    char name[64];
+    std::snprintf(name, sizeof(name), "_rgb8_256_chara_ico_%03d.png", tid);
+    return FindUiTexture(container, name) ? tid : -1;
 }
 
 // ---------------------------------------------------------------------------
@@ -514,15 +561,69 @@ inline void __attribute__((sysv_abi)) BuildCharacterGridHook(void* save_data) {
 
 inline void __attribute__((sysv_abi)) PortraitIconLoadHook(void* panel) {
     using Native = void(__attribute__((sysv_abi))*)(void*);
-    if (base && grid_ready) {
+    if (base && grid_ready && panel) {
+        // Tiles look up "_rgb8_256_chara_ico_%03d.png" by grid id in the portrait registry (panel+0x80).
+        // Custom tiles use their merged portrait (_rgb8_256_chara_ico_1000+.png) when the Mod Loader added one,
+        // otherwise they fall back to the base character's portrait.
+        void* container = JStarsMotionProbe::Field<void*>(panel, 0x80);
+        {
+            std::lock_guard lock(gate);
+            std::memcpy(grid_icon, grid_base, sizeof(grid_icon));
+            for (int c = 0; c < MaxGridCols; ++c) {
+                for (int r = 0; r < 4; ++r) {
+                    const int v = grid_custom[c][r];
+                    if (v < CustomCharBaseId) continue;
+                    const int tid = ResolveCustomPortraitId(container, v - CustomCharBaseId);
+                    if (tid >= 0) grid_icon[c][r] = tid;
+                }
+            }
+        }
         auto* grid_ptr_slot = reinterpret_cast<void**>(base + 0x7e3df8);
         void* prev = *grid_ptr_slot;
-        *grid_ptr_slot = grid_base;
+        *grid_ptr_slot = grid_icon;
         reinterpret_cast<Native>(portrait_icon_hook.Original())(panel);
         *grid_ptr_slot = prev;
         return;
     }
     reinterpret_cast<Native>(portrait_icon_hook.Original())(panel);
+}
+
+// 0x110ca0: per-seat selected-fighter portraits on Character Select (6 seats, two id arrays in the scene,
+// portrait registry at scene+0x430). Confirmed custom seats hold the base id, hovered custom tiles hold 1000+idx;
+// temporarily swap both to the merged portrait id so Goku Black shows Goku Black instead of Goku/blank.
+inline void __attribute__((sysv_abi)) SeatPortraitHook(void* scene) {
+    using Native = void(__attribute__((sysv_abi))*)(void*);
+    if (!base || !scene || characters.empty()) {
+        reinterpret_cast<Native>(seat_portrait_hook.Original())(scene);
+        return;
+    }
+    void* container = JStarsMotionProbe::Field<void*>(scene, 0x430);
+    struct Saved { int* field; int value; };
+    std::array<Saved, 12> saved{};
+    size_t n = 0;
+    {
+        std::lock_guard lock(gate);
+        for (int s = 0; s < 6; ++s) {
+            for (const uintptr_t off : {uintptr_t{0x60}, uintptr_t{0x2c0}}) {
+                auto* field = reinterpret_cast<int*>(reinterpret_cast<uintptr_t>(scene) + off + static_cast<uintptr_t>(s) * 0x2c);
+                const int v = *field;
+                int idx = -1;
+                if (v >= CustomCharBaseId) {
+                    idx = v - CustomCharBaseId;
+                } else if (seat_custom_char[s] >= 0 && static_cast<size_t>(seat_custom_char[s]) < characters.size() &&
+                           characters[static_cast<size_t>(seat_custom_char[s])].base_character_id == v) {
+                    idx = seat_custom_char[s];
+                }
+                if (idx < 0) continue;
+                const int tid = ResolveCustomPortraitId(container, idx);
+                if (tid < 0 || tid == v) continue;
+                saved[n++] = {field, v};
+                *field = tid;
+            }
+        }
+    }
+    reinterpret_cast<Native>(seat_portrait_hook.Original())(scene);
+    for (size_t i = 0; i < n; ++i) *saved[i].field = saved[i].value;
 }
 
 inline void __attribute__((sysv_abi)) SeriesLogoLoadHook(void* panel) {
@@ -778,6 +879,35 @@ inline void __attribute__((sysv_abi)) StageSelectDispatchHook(void* panel, int* 
     reinterpret_cast<Native>(stage_dispatch_hook.Original())(panel, msg);
 }
 
+// After the native thumbnail routine drew the base map's preview, swap in the add-on's own merged textures
+// (512_256_map_ico_1NN.png / _rgb8_512_256_map_ico_tx_1NN.png) from the Stage Select pack when present.
+inline void ApplyCustomStageThumb(void* panel, int map_idx) {
+    int tex_id = -1;
+    {
+        std::lock_guard lock(gate);
+        if (map_idx < 0 || static_cast<size_t>(map_idx) >= maps.size()) return;
+        tex_id = CustomMapTextureBase + maps[static_cast<size_t>(map_idx)].ui_slot;
+    }
+    void* ui = PanelUi(panel);
+    if (!ui) return;
+    void* pack = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(ui) + 0x18);
+    void* layout = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(ui) + 0x8);
+    if (!pack || !layout) return;
+    const struct { uintptr_t widget_id_rva; const char* fmt; } parts[] = {
+        {0x7ed730, "512_256_map_ico_%03d.png"},
+        {0x7ed734, "_rgb8_512_256_map_ico_tx_%03d.png"},
+    };
+    for (const auto& part : parts) {
+        const int widget_id = *reinterpret_cast<const int*>(base + part.widget_id_rva);
+        void* widget = reinterpret_cast<FindWidgetFn>(base + 0x1fc070)(layout, widget_id);
+        if (!widget) continue;
+        char name[64];
+        std::snprintf(name, sizeof(name), part.fmt, tex_id);
+        void* tex = FindUiTexture(pack, name);
+        if (tex) reinterpret_cast<SetWidgetTexFn>(base + 0x200880)(widget, tex);
+    }
+}
+
 inline void __attribute__((sysv_abi)) StageSelectThumbHook(void* panel) {
     using Native = void(__attribute__((sysv_abi))*)(void*);
     if (loaded && panel) {
@@ -793,6 +923,7 @@ inline void __attribute__((sysv_abi)) StageSelectThumbHook(void* panel) {
             *cur_field = base_id;
             reinterpret_cast<Native>(stage_thumb_hook.Original())(panel);
             *cur_field = cur_id;
+            ApplyCustomStageThumb(panel, cur_id - CustomMapBaseId);
             return;
         }
     }
@@ -1025,6 +1156,8 @@ inline void Prepare(uintptr_t address, size_t size, bool destroyed_stages_active
             reinterpret_cast<uintptr_t>(&PortraitIconLoadHook));
         add(series_logo_hook, 0x109bc0, "554889e54157415641554154534881ec88000000",
             reinterpret_cast<uintptr_t>(&SeriesLogoLoadHook));
+        add(seat_portrait_hook, 0x110ca0, "554889e54157415641554154534881eca8000000",
+            reinterpret_cast<uintptr_t>(&SeatPortraitHook));
         add(chara_name_hook, 0x2042d0, "554889e541565389f34989fe41837e0800",
             reinterpret_cast<uintptr_t>(&GetCharacterNameHook));
         add(load_seat_hook, 0x97a40, "554889e541574156415541545350",

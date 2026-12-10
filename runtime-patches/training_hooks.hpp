@@ -232,6 +232,7 @@ public:
             (rva==0xfd620  && verified_prefix==JStarsMods::Hex("554889e54157415641554154534883ec38")) ||
             (rva==0x109a20 && verified_prefix==JStarsMods::Hex("554889e54157415641554154534881ec98000000")) ||
             (rva==0x109bc0 && verified_prefix==JStarsMods::Hex("554889e54157415641554154534881ec88000000")) ||
+            (rva==0x110ca0 && verified_prefix==JStarsMods::Hex("554889e54157415641554154534881eca8000000")) ||
             (rva==0x2042d0 && verified_prefix==JStarsMods::Hex("554889e541565389f34989fe41837e0800")) ||
             (rva==0x195e10 && verified_prefix==JStarsMods::Hex("554889e54156534989f64889fb418b4608")) ||
             (rva==0x195900 && verified_prefix==JStarsMods::Hex("554889e54157415641554154534881ec88000000")) ||

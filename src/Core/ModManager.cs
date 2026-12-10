@@ -59,6 +59,7 @@ public sealed class ModManager
     public string ModdedRuntimeSource => Path.Combine(RootDir, "runtime", "jstars_runtime_modded.exe");
     public string ConfigPath => Path.Combine(RootDir, "config.json");
     public string DeployStatePath => Path.Combine(RootDir, "deploy-state.json");
+    public string GeneratedDir => Path.Combine(RootDir, "generated");
 
     public LoaderConfig Config { get; private set; } = new();
     public DeployState State { get; private set; } = new();
@@ -884,6 +885,38 @@ public sealed class ModManager
             }
         }
 
+        // Step 3b: Merge Add-on Stage Select previews & Character Select portraits into the shared UI packs
+        // (extra uniquely named textures; vanilla textures untouched) so they show the first time the menus open.
+        var generatedFiles = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase); // game rel path -> generated file
+        AddonUiMerger.Result? uiMerge = null;
+        if (addonChars.Count > 0 || addonMaps.Count > 0)
+        {
+            try
+            {
+                uiMerge = AddonUiMerger.Build(GeneratedDir, AssetIndex,
+                    key => winningFiles.TryGetValue(key, out var w) ? w.File.SourceFullPath : null,
+                    addonChars, addonMaps);
+                foreach (var m in uiMerge.Messages)
+                {
+                    messages.Add(m);
+                    Emit(m);
+                }
+                foreach (var (rel, path) in uiMerge.Files)
+                {
+                    winningFiles.Remove(rel.Replace('\\', '/').ToLowerInvariant());
+                    generatedFiles[rel] = path;
+                }
+            }
+            catch (Exception ex)
+            {
+                string w = "WARNING: Add-on UI texture merge failed (previews/portraits will fall back to base images): " + ex.Message;
+                messages.Add(w);
+                Emit(w);
+                uiMerge = null;
+                generatedFiles.Clear();
+            }
+        }
+
         // Group CPK masks per archive
         var masksByCpk = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
         foreach (var spec in GameSpec.Cpks)
@@ -910,6 +943,12 @@ public sealed class ModManager
 
         int totalMasked = 0;
         int modifiedCpks = 0;
+
+        foreach (var rel in generatedFiles.Keys)
+        {
+            if (AssetIndex.TryResolveRelativePath(rel, out var genEntry) && genEntry != null)
+                masksByCpk[genEntry.CpkFileName].Add(genEntry.NormalizedKey);
+        }
 
         // Step 4: Apply TOC masks to each affected CPK (preserving exact file size & file count!)
         foreach (var spec in GameSpec.Cpks)
@@ -980,35 +1019,61 @@ public sealed class ModManager
             deployedFiles++;
         }
 
+        // Step 5b: Deploy generated merged UI packs (Add-on previews & portraits)
+        foreach (var (rel, path) in generatedFiles)
+        {
+            string destPath = Path.Combine(dataPs4, rel.Replace('/', Path.DirectorySeparatorChar));
+            Directory.CreateDirectory(Path.GetDirectoryName(destPath)!);
+            if (File.Exists(destPath))
+            {
+                File.SetAttributes(destPath, FileAttributes.Normal);
+                File.Delete(destPath);
+            }
+            DeploySingleFile(path, destPath, Config.UseHardlinks);
+            newState.DeployedLooseFiles.Add(rel);
+            deployedFiles++;
+        }
+
         // Step 6: Generate custom-roster.json for dynamic Add-on Characters & Add-on Maps
         string customRosterPath = Path.Combine(gameFolder, "custom-roster.json");
         if (addonChars.Count > 0 || addonMaps.Count > 0)
         {
             var roster = new CustomRosterManifest { Version = 1 };
-            foreach (var c in addonChars)
+            for (int slot = 0; slot < addonChars.Count; slot++)
             {
+                var c = addonChars[slot];
                 var entry = new CustomRosterCharacter
                 {
                     Id = c.Id,
                     Name = c.Name,
                     Author = c.Author,
                     BaseCharacterId = c.Manifest.BaseCharacterId,
+                    UiSlot = slot,
                 };
                 foreach (var f in c.Files)
                     entry.Files[f.NormalizedTargetKey] = f.SourceFullPath.Replace('\\', '/');
                 roster.Characters.Add(entry);
             }
-            foreach (var m in addonMaps)
+            for (int slot = 0; slot < addonMaps.Count; slot++)
             {
+                var m = addonMaps[slot];
                 var entry = new CustomRosterMap
                 {
                     Id = m.Id,
                     Name = m.Name,
                     Author = m.Author,
                     BaseMapId = m.Manifest.BaseMapId,
+                    UiSlot = slot,
                 };
+                bool previewMerged = uiMerge?.MapsWithPreview.Contains(m.FolderName) == true;
                 foreach (var f in m.Files)
+                {
+                    // The Stage Select pack is now merged globally (preview lives under its own texture name),
+                    // so it must not be swapped per-map anymore (that made vanilla Namek show the add-on's picture).
+                    if (previewMerged && f.NormalizedTargetKey.StartsWith(AddonUiMerger.MapSelectPrefix, StringComparison.OrdinalIgnoreCase))
+                        continue;
                     entry.Files[f.NormalizedTargetKey] = f.SourceFullPath.Replace('\\', '/');
+                }
                 roster.Maps.Add(entry);
             }
             WriteJsonAtomic(customRosterPath, roster);
