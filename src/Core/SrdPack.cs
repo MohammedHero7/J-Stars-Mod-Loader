@@ -471,6 +471,22 @@ public static class SrdPack
         return outp.ToArray();
     }
 
+    /// <summary>$TXR header (16 bytes) and the single .srdv resource (offset, size) of a texture, or null.</summary>
+    public static (byte[] Header, int Offset, int Size)? TextureResource(byte[] srd, string name)
+    {
+        foreach (var b in Blocks(srd, 0, srd.Length))
+        {
+            if (b.Tag != "$TXR") continue;
+            if (FirstRsi(srd, b) is not { } r || !string.Equals(RsiName(srd, r), name, StringComparison.OrdinalIgnoreCase)) continue;
+            if (srd[r.DataStart + 3] != 1 || b.DataLen < 16) return null;
+            uint addr = BinaryPrimitives.ReadUInt32LittleEndian(srd.AsSpan(r.DataStart + 0x10, 4));
+            int size = (int)BinaryPrimitives.ReadUInt32LittleEndian(srd.AsSpan(r.DataStart + 0x14, 4));
+            if ((addr & 0xF0000000u) != 0x40000000u) return null;
+            return (srd.AsSpan(b.DataStart, 16).ToArray(), (int)(addr & 0x0FFFFFFFu), size);
+        }
+        return null;
+    }
+
     public static bool HasTexture(byte[] srd, string name) =>
         TextureNames(srd).Exists(n => string.Equals(n, name, StringComparison.OrdinalIgnoreCase));
 

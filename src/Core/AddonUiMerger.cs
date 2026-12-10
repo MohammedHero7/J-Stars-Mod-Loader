@@ -29,6 +29,13 @@ public static class AddonUiMerger
     public const string CharacterImgV = "progress/character_img/progress_character_img_ALL_v.pak";
     public const string MapSelectPrefix = "progress/map_select/progress_scene_map_select_";
 
+    /// <summary>Optional Character Select portrait image in an Add-on Character's folder (scaled to 256x220).</summary>
+    public static readonly string[] PortraitImageNames =
+    {
+        "portrait.png", "portrait.jpg", "portrait.jpeg", "portrait.bmp",
+        "css_portrait.png", "select_portrait.png",
+    };
+
     private static readonly Regex MapSelectV = new(@"^progress/map_select/progress_scene_map_select_([a-z]+)_v\.pak$",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
@@ -144,45 +151,92 @@ public static class AddonUiMerger
         }
 
         // ------------------------------------------------------------------ Character Select portraits
+        // Converted to the exact vanilla portrait format (256x220 BGRA8, layout 0, same $TXR header as the base
+        // character's portrait) so the tile shows it framed like every other fighter.
+        SrdPack.SrdLocation? portraitPack = null;
         for (int slot = 0; slot < chars.Count; slot++)
         {
             var mod = chars[slot];
             int baseId = mod.Manifest.BaseCharacterId;
             string srcName = $"_rgb8_256_chara_ico_{baseId:000}.png";
             string dstName = $"_rgb8_256_chara_ico_{CharTextureBase + slot}.png";
+            try
+            {
+                byte[]? bgra = null;
+                int w = 0, h = 0;
+                string from = "";
 
-            // Portrait sources, best first: the mod's own character_img pack, then its 256 icon pack.
-            var candidates = new List<(string MKey, string VKey)>
-            {
-                (CharacterImgM.ToLowerInvariant(), CharacterImgV.ToLowerInvariant()),
-                ($"progress/common/chara_256_ico/_rgb8_256_chara_ico_{baseId:000}_all_m.pak",
-                 $"progress/common/chara_256_ico/_rgb8_256_chara_ico_{baseId:000}_all_v.pak"),
-            };
-            bool tried = false;
-            foreach (var (mKey, vKey) in candidates)
-            {
-                var vFile = FindFile(mod, vKey);
-                if (vFile == null) continue;
-                tried = true;
-                try
+                string? image = PortraitImageNames.Select(n => Path.Combine(mod.FolderPath, n)).FirstOrDefault(File.Exists);
+                if (image != null)
                 {
-                    byte[] srcV = File.ReadAllBytes(vFile.SourceFullPath);
-                    var modM = FindFile(mod, mKey);
-                    byte[] srcM = modM != null ? File.ReadAllBytes(modM.SourceFullPath)
-                        : ReadBase(mKey, out _) ?? throw new FileNotFoundException($"{mKey} not found in mod or game CPKs.");
-                    CopyInto(srcM, srcV, srcName, dstName);
-                    result.CharsWithPortrait.Add(mod.FolderName);
-                    result.Messages.Add($"Character Select portrait for '{mod.Name}' merged as {dstName} (from {Path.GetFileName(vFile.SourceFullPath)}).");
-                    break;
+                    bgra = Ps4Texture.LoadImageBgra(image, out w, out h);
+                    from = Path.GetFileName(image);
                 }
-                catch (Exception ex)
+                else
                 {
-                    result.Messages.Add($"WARNING: Could not merge Character Select portrait for '{mod.Name}' from {Path.GetFileName(vFile.SourceFullPath)}: {ex.Message}");
+                    // Texture sources, best first: the mod's own character_img pack, then its 256 icon pack.
+                    var candidates = new List<(string MKey, string VKey)>
+                    {
+                        (CharacterImgM.ToLowerInvariant(), CharacterImgV.ToLowerInvariant()),
+                        ($"progress/common/chara_256_ico/_rgb8_256_chara_ico_{baseId:000}_all_m.pak",
+                         $"progress/common/chara_256_ico/_rgb8_256_chara_ico_{baseId:000}_all_v.pak"),
+                    };
+                    foreach (var (mKey, vKey) in candidates)
+                    {
+                        var vFile = FindFile(mod, vKey);
+                        if (vFile == null) continue;
+                        byte[] srcV = File.ReadAllBytes(vFile.SourceFullPath);
+                        var modM = FindFile(mod, mKey);
+                        byte[] srcM = modM != null ? File.ReadAllBytes(modM.SourceFullPath)
+                            : ReadBase(mKey, out _) ?? throw new FileNotFoundException($"{mKey} not found in mod or game CPKs.");
+                        var src = SrdPack.FindTexture(srcM, srcV, srcName)
+                                  ?? throw new InvalidDataException($"{srcName} not found in the mod's {Path.GetFileName(vFile.SourceFullPath)}");
+                        var res = SrdPack.TextureResource(src.Srd, srcName)
+                                  ?? throw new InvalidDataException($"{srcName} has an unsupported resource layout");
+                        bgra = Ps4Texture.DecodeToBgra(res.Header, src.Srdv.AsSpan(res.Offset, res.Size).ToArray(), out w, out h);
+                        from = Path.GetFileName(vFile.SourceFullPath);
+                        break;
+                    }
                 }
+                if (bgra == null)
+                {
+                    result.Messages.Add($"'{mod.Name}' has no portrait (portrait.png, progress_character_img_ALL_v.pak or _rgb8_256_chara_ico_{baseId:000}_ALL_v.pak); Character Select will show the base character's portrait.");
+                    continue;
+                }
+
+                // Vanilla portrait of the base character = exact target format & $TXR header.
+                if (portraitPack == null)
+                {
+                    byte[]? bm = ReadBase(CharacterImgM, out _);
+                    byte[]? bv = ReadBase(CharacterImgV, out _);
+                    if (bm == null || bv == null) throw new FileNotFoundException("progress_character_img_ALL pack not found in game CPKs.");
+                    portraitPack = SrdPack.FindTexture(bm, bv, "_rgb8_256_chara_ico_000.png")
+                                   ?? throw new InvalidDataException($"portrait SRD not found in {CharacterImgM}");
+                }
+                string templateName = SrdPack.HasTexture(portraitPack.Srd, srcName) ? srcName : "_rgb8_256_chara_ico_000.png";
+                var tres = SrdPack.TextureResource(portraitPack.Srd, templateName)
+                           ?? throw new InvalidDataException($"{templateName} has an unsupported resource layout");
+                var (tw, th, tfmt, tlayout) = Ps4Texture.ReadHeader(tres.Header);
+                if (tfmt != 0x01 || tlayout != 0)
+                    throw new InvalidDataException($"unexpected vanilla portrait format 0x{tfmt:x2}/layout {tlayout}");
+                // Icons often carry transparent padding (Goku Black's 205x176 icon is only drawn in its left 176 px):
+                // crop to the visible art, then fill the tile without stretching.
+                byte[] visible = Ps4Texture.CropToOpaque(bgra, w, h, out int vw, out int vh);
+                byte[] encoded = Ps4Texture.EncodeBgraLayout0(Ps4Texture.CoverResize(visible, vw, vh, tw, th), tw, th);
+                if (encoded.Length != tres.Size)
+                    throw new InvalidDataException($"encoded portrait is {encoded.Length} bytes, vanilla slot is {tres.Size}");
+                byte[] patched = (byte[])portraitPack.Srdv.Clone();
+                Buffer.BlockCopy(encoded, 0, patched, tres.Offset, encoded.Length);
+
+                EnsureDest();
+                (uiSrd, uiSrdv) = SrdPack.CopyTexture(portraitPack.Srd, patched, templateName, uiSrd!, uiSrdv!, dstName, portraitPack.Srd);
+                changed = true;
+                result.CharsWithPortrait.Add(mod.FolderName);
+                result.Messages.Add($"Character Select portrait for '{mod.Name}' added as {dstName} (from {from}, {w}x{h}, visible {vw}x{vh} -> {tw}x{th}).");
             }
-            if (!tried)
+            catch (Exception ex)
             {
-                result.Messages.Add($"'{mod.Name}' has no portrait pack (progress_character_img_ALL_v.pak or _rgb8_256_chara_ico_{baseId:000}_ALL_v.pak); Character Select will show the base character's portrait.");
+                result.Messages.Add($"WARNING: Could not add Character Select portrait for '{mod.Name}': {ex.Message}");
             }
         }
 

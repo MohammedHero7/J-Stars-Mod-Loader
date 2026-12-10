@@ -45,6 +45,8 @@ public sealed class ModManager
         "preview.png", "preview.jpg", "preview.jpeg", "preview.bmp",
         "thumbnail.png", "thumbnail.jpg", "thumbnail.jpeg",
         "cover.png", "cover.jpg", "cover.jpeg",
+        "portrait.png", "portrait.jpg", "portrait.jpeg", "portrait.bmp",
+        "css_portrait.png", "select_portrait.png",
         "desktop.ini",
         "thumbs.db",
         ".ds_store",
