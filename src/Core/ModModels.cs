@@ -48,6 +48,16 @@ public sealed class ModManifest
     // Backward-compatible legacy alias
     [JsonPropertyName("image")]
     public string Image { get; set; } = "";
+
+    /// <summary>"ps3" for a mod made for (or converted to) the PS3 port; empty = PS4 / unknown.</summary>
+    [JsonPropertyName("platform")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public string Platform { get; set; } = "";
+
+    /// <summary>An Add-on Character's name in the game's menus (PS3 port); empty = the mod's name without " (...)" parts.</summary>
+    [JsonPropertyName("display_name")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public string DisplayName { get; set; } = "";
 }
 
 public sealed class ModFileMapping
@@ -230,6 +240,14 @@ public sealed class LoaderConfig
 
     [JsonPropertyName("launcher_exe")]
     public string LauncherExe { get; set; } = "";
+
+    /// <summary>"ps4" (CUSA01593 + J-Project Re:+, default) or "ps3" (the JSP Fan Revival PS3 port).</summary>
+    [JsonPropertyName("target")]
+    public string Target { get; set; } = GameTargets.Ps4;
+
+    /// <summary>The PS3 port install folder (holds jsp-launcher.exe, jsp-install.ini, mods.txt and mods\).</summary>
+    [JsonPropertyName("ps3_port_folder")]
+    public string Ps3PortFolder { get; set; } = "";
 
     [JsonPropertyName("use_hardlinks")]
     public bool UseHardlinks { get; set; } = true;

@@ -374,6 +374,8 @@
                                         <Button x:Name="BtnSetModBanner" Content="Set Banner" Style="{StaticResource DarkButton}" Click="SetModBanner_Click" Margin="0,0,6,4" IsEnabled="False"/>
                                         <Button x:Name="BtnEditMod" Content="Edit Info" Style="{StaticResource DarkButton}" Click="EditMod_Click" Margin="0,0,6,4" IsEnabled="False"/>
                                         <Button x:Name="BtnOpenModFolder" Content="Open Folder" Style="{StaticResource DarkButton}" Click="OpenModFolder_Click" Margin="0,0,6,4" IsEnabled="False"/>
+                                        <Button x:Name="BtnConvertPs3" Content="Convert to PS3" Style="{StaticResource DarkButton}" Click="ConvertPs3_Click" Margin="0,0,6,4" IsEnabled="False"
+                                                ToolTip="Make a PS3 copy of this PS4 texture mod for the PS3 port (changed textures are converted; geometry is not yet)"/>
                                     </WrapPanel>
                                     <Button Grid.Column="1" x:Name="BtnDeleteMod" Content="Delete" Style="{StaticResource DarkButton}" Foreground="#FCA5A5" VerticalAlignment="Top" Click="DeleteMod_Click" IsEnabled="False"/>
                                 </Grid>
@@ -418,7 +420,7 @@
                                         </DataTemplate>
                                     </DataGridTemplateColumn.CellTemplate>
                                 </DataGridTemplateColumn>
-                                <DataGridTextColumn Header="Relative Path (data/PS4/...)" Binding="{Binding RelativePath}" Width="*" IsReadOnly="True"/>
+                                <DataGridTextColumn x:Name="CpkPathColumn" Header="Relative Path (data/PS4/...)" Binding="{Binding RelativePath}" Width="*" IsReadOnly="True"/>
                                 <DataGridTextColumn Header="ID" Binding="{Binding Id}" Width="66" IsReadOnly="True"/>
                                 <DataGridTextColumn Header="Size" Binding="{Binding SizeText}" Width="96" IsReadOnly="True"/>
                                 <DataGridTextColumn Header="Active Mod Override" Binding="{Binding ActiveMod}" Width="190" IsReadOnly="True"/>
@@ -456,8 +458,29 @@
                     <StackPanel HorizontalAlignment="Stretch" Margin="0,0,6,0">
                         <Border Background="{StaticResource BgSurface}" BorderBrush="{StaticResource BorderBrushDark}" BorderThickness="1" CornerRadius="10" Padding="22" Margin="0,0,0,14">
                             <StackPanel>
+                                <TextBlock Text="GAME TARGET" FontSize="11.5" FontWeight="Bold" Foreground="{StaticResource AccentGold}" Margin="0,0,0,12"/>
+                                <WrapPanel Margin="0,0,0,10">
+                                    <Button x:Name="BtnTargetPs4" Content="PS4 — J-Project Re:+ (CUSA01593)" Style="{StaticResource DarkButton}" Click="TargetPs4_Click" Margin="0,0,10,6" MinWidth="250"/>
+                                    <Button x:Name="BtnTargetPs3" Content="PS3 — JSP Fan Revival port (BLUS31519)" Style="{StaticResource DarkButton}" Click="TargetPs3_Click" Margin="0,0,0,6" MinWidth="250"/>
+                                </WrapPanel>
+                                <TextBlock x:Name="TargetStatusText" Text="" FontSize="12.5" Foreground="{StaticResource TextSecondary}" TextWrapping="Wrap"/>
+                            </StackPanel>
+                        </Border>
+
+                        <Border Background="{StaticResource BgSurface}" BorderBrush="{StaticResource BorderBrushDark}" BorderThickness="1" CornerRadius="10" Padding="22" Margin="0,0,0,14">
+                            <StackPanel>
                                 <TextBlock Text="GAME &amp; LAUNCHER PATHS" FontSize="11.5" FontWeight="Bold" Foreground="{StaticResource AccentGold}" Margin="0,0,0,14"/>
 
+                                <StackPanel x:Name="Ps3PathsPanel" Visibility="Collapsed">
+                                <TextBlock Text="PS3 Port Folder (JSP Fan Revival, the folder with jsp-launcher.exe and run.cmd)" FontSize="12.5" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,6"/>
+                                <DockPanel Margin="0,0,0,8">
+                                    <Button DockPanel.Dock="Right" Content="Browse…" Style="{StaticResource DarkButton}" MinWidth="96" Margin="10,0,0,0" Click="BrowsePs3PortFolder_Click"/>
+                                    <TextBox x:Name="SettingsPs3PortBox" Style="{StaticResource DarkTextBox}" IsReadOnly="True"/>
+                                </DockPanel>
+                                <TextBlock x:Name="Ps3DiscText" Text="" FontSize="12" Foreground="{StaticResource TextMuted}" TextWrapping="Wrap" Margin="0,0,0,18"/>
+                                </StackPanel>
+
+                                <StackPanel x:Name="Ps4PathsPanel">
                                 <TextBlock Text="J-Stars Victory VS+ Game Folder (CUSA01593 v01.02 containing eboot.bin)" FontSize="12.5" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,6"/>
                                 <DockPanel Margin="0,0,0,16">
                                     <Button DockPanel.Dock="Right" Content="Browse…" Style="{StaticResource DarkButton}" MinWidth="96" Margin="10,0,0,0" Click="BrowseGameFolder_Click"/>
@@ -469,6 +492,7 @@
                                     <Button DockPanel.Dock="Right" Content="Browse…" Style="{StaticResource DarkButton}" MinWidth="96" Margin="10,0,0,0" Click="BrowseLauncherExe_Click"/>
                                     <TextBox x:Name="SettingsLauncherExeBox" Style="{StaticResource DarkTextBox}" IsReadOnly="True"/>
                                 </DockPanel>
+                                </StackPanel>
 
                                 <Border Background="#111622" BorderBrush="{StaticResource BorderBrushSubtle}" BorderThickness="1" CornerRadius="8" Padding="16,12">
                                     <DockPanel>
@@ -482,7 +506,7 @@
                             </StackPanel>
                         </Border>
 
-                        <Border Background="{StaticResource BgSurface}" BorderBrush="{StaticResource BorderBrushDark}" BorderThickness="1" CornerRadius="10" Padding="22" Margin="0,0,0,14">
+                        <Border x:Name="Ps4RuntimeCard" Background="{StaticResource BgSurface}" BorderBrush="{StaticResource BorderBrushDark}" BorderThickness="1" CornerRadius="10" Padding="22" Margin="0,0,0,14">
                             <StackPanel>
                                 <TextBlock Text="ADD-ON CHARACTERS &amp; MAPS RUNTIME (NATIVE IN-GAME MENUS)" FontSize="11.5" FontWeight="Bold" Foreground="{StaticResource AccentGold}" Margin="0,0,0,10"/>
                                 <TextBlock x:Name="RuntimeStatusText" Text="Checking runtime..." FontSize="12.5" Foreground="{StaticResource TextSecondary}" TextWrapping="Wrap" Margin="0,0,0,12"/>
@@ -525,6 +549,15 @@
                         <Border Background="{StaticResource BgSurface}" BorderBrush="{StaticResource BorderBrushDark}" BorderThickness="1" CornerRadius="10" Padding="22" Margin="0,0,0,14">
                             <StackPanel>
                                 <TextBlock Text="HOW MOD LOADING WORKS" FontSize="11.5" FontWeight="Bold" Foreground="{StaticResource AccentGold}" Margin="0,0,0,12"/>
+                                <StackPanel x:Name="Ps3HowPanel" Visibility="Collapsed">
+                                    <TextBlock Text="• PS3 port: Deploy writes each loadable mod to the port's mods\&lt;id&gt;\ folder (files + mod.json with SHA-256 per file) and lists it in mods.txt. The port serves the changed archive entries itself; your disc files are never modified."
+                                               TextWrapping="Wrap" FontSize="12.5" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,6"/>
+                                    <TextBlock Text="• A replacement may be at most its original size rounded up to 2 KB, and must be a PS3-format file. PS4-format files and Add-on Characters/Maps (PS4 runtime only) are skipped with the reason in the log."
+                                               TextWrapping="Wrap" FontSize="12.5" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,6"/>
+                                    <TextBlock Text="• Mods that change gameplay files turn the port's online play off for that session (the port's own rule). Restore Vanilla removes only the folders and mods.txt lines the Mod Loader wrote."
+                                               TextWrapping="Wrap" FontSize="12.5" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,6"/>
+                                </StackPanel>
+                                <StackPanel x:Name="Ps4HowPanel">
                                 <TextBlock Text="• eboot.bin and jstars_runtime.exe are NEVER modified — J-Project Re:+ SHA-256 verification and Prepare-HUD always pass."
                                            TextWrapping="Wrap" FontSize="12.5" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,6"/>
                                 <TextBlock Text="• Vanilla CPK TOCs (~1.6 MB total) are backed up once with SHA-256 verification before any deployment."
@@ -533,6 +566,7 @@
                                            TextWrapping="Wrap" FontSize="12.5" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,6"/>
                                 <TextBlock Text="• Restore Vanilla reverts every CPK bit-for-bit and removes all deployed loose files."
                                            TextWrapping="Wrap" FontSize="12.5" Foreground="{StaticResource TextSecondary}"/>
+                                </StackPanel>
                             </StackPanel>
                         </Border>
 
@@ -543,7 +577,7 @@
                                     <Button Content="Open Mods Folder" Style="{StaticResource DarkButton}" Click="OpenModsDir_Click" Margin="0,0,10,8"/>
                                     <Button Content="Open Game Folder" Style="{StaticResource DarkButton}" Click="OpenGameDir_Click" Margin="0,0,10,8"/>
                                     <Button Content="Open Backups Folder" Style="{StaticResource DarkButton}" Click="OpenBackupsDir_Click" Margin="0,0,10,8"/>
-                                    <Button Content="Open Re:+ Save Folder" Style="{StaticResource DarkButton}" Click="OpenSaveDir_Click" Margin="0,0,0,8"/>
+                                    <Button x:Name="BtnOpenSaveDir" Content="Open Re:+ Save Folder" Style="{StaticResource DarkButton}" Click="OpenSaveDir_Click" Margin="0,0,0,8"/>
                                 </WrapPanel>
                             </StackPanel>
                         </Border>

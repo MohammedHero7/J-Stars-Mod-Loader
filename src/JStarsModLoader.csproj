@@ -11,7 +11,7 @@
     <RootNamespace>JStarsModLoader</RootNamespace>
     <Version>1.2.2</Version>
     <Product>J-Stars Victory VS+ Mod Loader</Product>
-    <Description>Mod Loader &amp; CPK Asset Toolkit for J-Stars Victory VS+ (PS4 CUSA01593 / J-Project Re:+)</Description>
+    <Description>Mod Loader &amp; CPK Asset Toolkit for J-Stars Victory VS+ (PS4 CUSA01593 / J-Project Re:+, PS3 port JSP Fan Revival)</Description>
     <ApplicationIcon>app.ico</ApplicationIcon>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
   </PropertyGroup>

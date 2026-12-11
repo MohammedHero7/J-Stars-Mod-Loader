@@ -46,6 +46,73 @@ public static class SrdPack
         return result;
     }
 
+    /// <summary>
+    /// A $CMP container made exactly <paramref name="target"/> bytes long without changing what it decompresses to: blocks that decompress
+    /// to nothing ("$CL0" with an output length of 0, filled with LZ tokens that copy nothing) are put before its first block, and the
+    /// container's compressed size grows by as much. Used for a stage add-on: every version of a
+    /// switched entry is served at one size (the archive's row has one size), so none ends in plain zeros a reader would take for a block.
+    /// </summary>
+    public static byte[] PadCmpTo(byte[] raw, long target)
+    {
+        // The game decompresses a large pack in place (the compressed bytes at the end of the output buffer, the output written from its
+        // start): the compressed data that is left must never stand closer to the end than the output that is left (the disc's files have no
+        // excess at any block). Bytes added at the end move every block towards the output and broke a stage (2026-12-11), so the padding
+        // goes first, right after the container's header: blocks that decompress to nothing, read (and passed) before any output is written.
+        if (raw.Length == target) return raw;
+        if (!IsCmp(raw)) throw new InvalidDataException("not a $CMP container");
+        if (raw.Length > target) throw new InvalidDataException("the container is larger than the size asked for");
+        long d = target - raw.Length;
+        var ms = new MemoryStream((int)target);
+        ms.Write(raw, 0, 0x20);
+        if (d < 16)
+        {
+            // too little room for a block: the first LZ block grows by d LZ tokens that copy nothing (inserted at the end of its tokens)
+            int p = 0x20;
+            while (p + 16 <= raw.Length && raw[p] == (byte)'$' && raw[p + 1] == (byte)'C' && raw[p + 2] != (byte)'L')
+                p += (int)BinaryPrimitives.ReadUInt32BigEndian(raw.AsSpan(p + 8));
+            if (p + 16 > raw.Length || raw[p + 2] != (byte)'L' || raw[p + 3] != (byte)'0') throw new InvalidDataException("no LZ block to pad by " + d + " B");
+            int bl = (int)BinaryPrimitives.ReadUInt32BigEndian(raw.AsSpan(p + 8));
+            ms.Write(raw, 0x20, p + bl - 0x20);
+            ms.Write(new byte[d]);
+            ms.Write(raw, p + bl, raw.Length - (p + bl));
+            var o = ms.ToArray();
+            BinaryPrimitives.WriteUInt32BigEndian(o.AsSpan(p + 8), (uint)(bl + d));
+            FixCmpSizes(o, d);
+            return o;
+        }
+        uint maxBlk = raw.Length >= 28 ? BinaryPrimitives.ReadUInt32BigEndian(raw.AsSpan(24)) : 0;
+        long cap = maxBlk >= 0x100 ? Math.Min(maxBlk, 0x3c10u) : 0x3c10;
+        long left = d;
+        var hdr = new byte[16];
+        Encoding.ASCII.GetBytes("$CL0").CopyTo(hdr, 0);
+        while (left > 0)
+        {
+            long blk = left <= cap ? left : (left - cap < 16 ? left - 16 : cap);
+            BinaryPrimitives.WriteUInt32BigEndian(hdr.AsSpan(4), 0);
+            BinaryPrimitives.WriteUInt32BigEndian(hdr.AsSpan(8), (uint)blk);
+            ms.Write(hdr);
+            ms.Write(new byte[blk - 16]);
+            left -= blk;
+        }
+        ms.Write(raw, 0x20, raw.Length - 0x20);
+        var outp = ms.ToArray();
+        FixCmpSizes(outp, d);
+        return outp;
+    }
+
+    private static void FixCmpSizes(byte[] o, long d)
+    {
+        BinaryPrimitives.WriteUInt32BigEndian(o.AsSpan(4), BinaryPrimitives.ReadUInt32BigEndian(o.AsSpan(4)) + (uint)d);
+        BinaryPrimitives.WriteUInt32BigEndian(o.AsSpan(20), BinaryPrimitives.ReadUInt32BigEndian(o.AsSpan(20)) + (uint)d);
+    }
+
+    /// <summary>Decodes only the first block of a $CMP container (enough to read the payload's magic).</summary>
+    public static byte[] DecompressFirstBlock(byte[] buf)
+    {
+        if (!IsCmp(buf) || buf.Length < 0x30) throw new InvalidDataException("Not a $CMP container.");
+        return DecodeBlock(buf, 0x20).Data;
+    }
+
     private static (byte[] Data, int Consumed) DecodeBlock(byte[] buf, int p)
     {
         string tag = Encoding.ASCII.GetString(buf, p, 4);
