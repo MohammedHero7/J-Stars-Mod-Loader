@@ -109,23 +109,27 @@ public partial class MainWindow : Window
             GameStatusBadge.Background = new SolidColorBrush(System.Windows.Media.Color.FromRgb(23, 42, 30));
             GameStatusBadge.BorderBrush = new SolidColorBrush(System.Windows.Media.Color.FromRgb(34, 197, 94));
             GameStatusText.Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(74, 222, 128));
-            GameStatusText.Text = $"✓ {v.TitleId} v{v.AppVersion} Verified ({manager.AssetIndex.TotalCount:N0} assets)";
+            GameStatusText.Text = manager.IsPs3
+                ? $"✓ PS3 Port {v.TitleId} v{v.AppVersion}{(manager.Ps3Info?.Built == true ? "" : " (not built yet)")} ({manager.AssetIndex.TotalCount:N0} assets)"
+                : $"✓ {v.TitleId} v{v.AppVersion} Verified ({manager.AssetIndex.TotalCount:N0} assets)";
         }
         else
         {
             GameStatusBadge.Background = new SolidColorBrush(System.Windows.Media.Color.FromRgb(45, 20, 24));
             GameStatusBadge.BorderBrush = new SolidColorBrush(System.Windows.Media.Color.FromRgb(239, 68, 68));
             GameStatusText.Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(252, 165, 165));
-            GameStatusText.Text = "⚠ Select valid CUSA01593 v01.02 folder in Settings";
+            GameStatusText.Text = manager.IsPs3
+                ? "⚠ Select a built PS3 port folder (JSP Fan Revival) in Settings"
+                : "⚠ Select valid CUSA01593 v01.02 folder in Settings";
         }
 
         // Deploy status badge
-        if (manager.State.Deployed)
+        if (manager.IsDeployed)
         {
             DeployStatusBadge.Background = new SolidColorBrush(System.Windows.Media.Color.FromRgb(42, 33, 18));
             DeployStatusBadge.BorderBrush = new SolidColorBrush(System.Windows.Media.Color.FromRgb(245, 183, 59));
             DeployStatusText.Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(253, 224, 71));
-            DeployStatusText.Text = $"MODDED: {manager.State.DeployedMods.Count} mod(s), {manager.State.DeployedLooseFiles.Count} file(s)";
+            DeployStatusText.Text = $"MODDED{(manager.IsPs3 ? " (PS3)" : "")}: {manager.DeployedModCount} mod(s), {manager.DeployedFileCount} file(s)";
         }
         else
         {
@@ -144,7 +148,9 @@ public partial class MainWindow : Window
         // Settings fields
         SettingsGameFolderBox.Text = manager.Config.GameFolder;
         SettingsLauncherExeBox.Text = manager.Config.LauncherExe;
+        SettingsPs3PortBox.Text = manager.Config.Ps3PortFolder;
         SettingsHardlinkCheck.IsChecked = manager.Config.UseHardlinks;
+        BindTargetUi();
 
         string effectiveRepo = AppUpdater.ResolveEffectiveRepo(manager.Config.UpdateRepo, manager.RootDir);
         SettingsUpdateRepoBox.Text = string.IsNullOrWhiteSpace(manager.Config.UpdateRepo) ? effectiveRepo : manager.Config.UpdateRepo;
@@ -175,6 +181,67 @@ public partial class MainWindow : Window
         RefreshModListView();
         RefreshCpkBrowser();
         UpdateFooterSummary();
+    }
+
+    private void BindTargetUi()
+    {
+        bool ps3 = manager.IsPs3;
+        BtnTargetPs4.Style = (Style)FindResource(ps3 ? "DarkButton" : "PrimaryButton");
+        BtnTargetPs3.Style = (Style)FindResource(ps3 ? "PrimaryButton" : "DarkButton");
+        Ps3PathsPanel.Visibility = ps3 ? Visibility.Visible : Visibility.Collapsed;
+        Ps4PathsPanel.Visibility = ps3 ? Visibility.Collapsed : Visibility.Visible;
+        Ps4RuntimeCard.Visibility = ps3 ? Visibility.Collapsed : Visibility.Visible;
+        Ps3HowPanel.Visibility = ps3 ? Visibility.Visible : Visibility.Collapsed;
+        Ps4HowPanel.Visibility = ps3 ? Visibility.Collapsed : Visibility.Visible;
+        BtnDeployLaunch.Content = ps3 ? "▶ Deploy & Launch PS3 Port" : "▶ Deploy & Launch Re:+";
+        BtnOpenSaveDir.Content = ps3 ? "Open PS3 Port Save Folder" : "Open Re:+ Save Folder";
+        CpkPathColumn.Header = ps3 ? "Relative Path (PS3_GAME/USRDIR/data/PS3/...)" : "Relative Path (data/PS4/...)";
+
+        if (ps3)
+        {
+            var pi = manager.Ps3Info;
+            TargetStatusText.Text = "Deploy writes mods to the PS3 port's own mods folder (mods.txt + mods\\<id>\\mod.json). " +
+                "Only PS3-format replacement files that fit the original slot can load; PS4-format files and Add-on Characters/Maps are skipped with the reason in the Activity Log. The PS4 game folder is not touched.";
+            Ps3DiscText.Text = pi == null ? "" :
+                pi.IsValid
+                    ? $"Disc: {pi.DiscFolder}  •  {pi.TitleId} v{pi.AppVersion}  •  {(pi.Built ? "built, ready to launch" : "not built yet: run run.cmd in the port folder")}{(pi.CanGrowArchives ? "  •  larger replacement files allowed (port patch active)" : "")}"
+                    : string.Join("  ", pi.Errors);
+        }
+        else
+        {
+            TargetStatusText.Text = "Deploy masks CPK entries in the PS4 game folder and redirects them to loose files (J-Project Re:+). The PS3 port is not touched.";
+            Ps3DiscText.Text = "";
+        }
+    }
+
+    private void TargetPs4_Click(object sender, RoutedEventArgs e) => SwitchTarget(GameTargets.Ps4);
+    private void TargetPs3_Click(object sender, RoutedEventArgs e) => SwitchTarget(GameTargets.Ps3);
+
+    private void SwitchTarget(string target)
+    {
+        if (isBusy) return;
+        manager.SetTarget(target);
+        BindAllUi();
+        FooterStatusText.Text = manager.IsPs3 ? "Target: PS3 port (JSP Fan Revival)." : "Target: PS4 (J-Project Re:+).";
+    }
+
+    private void BrowsePs3PortFolder_Click(object sender, RoutedEventArgs e)
+    {
+        using var dlg = new System.Windows.Forms.FolderBrowserDialog
+        {
+            Description = "Select the PS3 port folder (JSP Fan Revival) that holds jsp-launcher.exe",
+            SelectedPath = manager.Config.Ps3PortFolder,
+            UseDescriptionForTitle = true,
+        };
+        if (dlg.ShowDialog() != System.Windows.Forms.DialogResult.OK) return;
+        if (!Ps3Port.LooksLikePortFolder(dlg.SelectedPath))
+        {
+            System.Windows.MessageBox.Show(this, "That folder has no jsp-launcher.exe and firstrun.py. Pick the \"JSP Fan Revival\" folder of the PS3 port.",
+                "PS3 Port Folder", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+        manager.SetPs3PortFolder(dlg.SelectedPath);
+        BindAllUi();
     }
 
     private void RefreshModListView()
@@ -222,7 +289,7 @@ public partial class MainWindow : Window
             InspectorConflictBox.Visibility = Visibility.Collapsed;
             InspectorFilesHeader.Text = "TARGET FILES";
             ModFilesGrid.ItemsSource = null;
-            BtnSetModLogo.IsEnabled = BtnSetModBanner.IsEnabled = BtnEditMod.IsEnabled = BtnOpenModFolder.IsEnabled = BtnDeleteMod.IsEnabled = false;
+            BtnSetModLogo.IsEnabled = BtnSetModBanner.IsEnabled = BtnEditMod.IsEnabled = BtnOpenModFolder.IsEnabled = BtnDeleteMod.IsEnabled = BtnConvertPs3.IsEnabled = false;
             return;
         }
 
@@ -272,6 +339,7 @@ public partial class MainWindow : Window
         InspectorFilesHeader.Text = $"TARGET FILES ({mod.FileCount} • {mod.TotalSizeText})";
         ModFilesGrid.ItemsSource = mod.Files;
         BtnSetModLogo.IsEnabled = BtnSetModBanner.IsEnabled = BtnEditMod.IsEnabled = BtnOpenModFolder.IsEnabled = BtnDeleteMod.IsEnabled = true;
+        BtnConvertPs3.IsEnabled = !string.Equals(mod.Manifest.Platform, "ps3", StringComparison.OrdinalIgnoreCase);
     }
 
     private void UpdateFooterSummary()
@@ -594,6 +662,28 @@ public partial class MainWindow : Window
         if (ModsGrid.SelectedItem is ModEntry mod) OpenInExplorer(mod.FolderPath);
     }
 
+    private async void ConvertPs3_Click(object sender, RoutedEventArgs e)
+    {
+        if (isBusy || ModsGrid.SelectedItem is not ModEntry mod) return;
+        SetBusy(true, $"Converting '{mod.Name}' to PS3...");
+        try
+        {
+            var report = await Task.Run(() => manager.ConvertModToPs3(mod));
+            BindAllUi();
+            System.Windows.MessageBox.Show(this, string.Join("\n", report.Messages.Take(40)) + (report.Messages.Count > 40 ? "\n..." : ""),
+                report.Success ? "Converted to PS3" : "PS3 Conversion", MessageBoxButton.OK, report.Success ? MessageBoxImage.Information : MessageBoxImage.Warning);
+            FooterStatusText.Text = report.Messages.LastOrDefault() ?? "";
+        }
+        catch (Exception ex)
+        {
+            System.Windows.MessageBox.Show(this, $"Conversion failed:\n{ex.Message}", "PS3 Conversion", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+        finally
+        {
+            SetBusy(false);
+        }
+    }
+
     private void DeleteMod_Click(object sender, RoutedEventArgs e)
     {
         if (ModsGrid.SelectedItem is not ModEntry mod) return;
@@ -673,10 +763,20 @@ public partial class MainWindow : Window
             }
             FooterStatusText.Text = report.Messages.LastOrDefault() ?? "Deployment complete.";
 
+            if (manager.IsPs3 && manager.Ps3State.SkippedMods.Count > 0)
+            {
+                var skipped = report.Messages.Where(m => m.StartsWith("SKIPPED", StringComparison.Ordinal) || m.StartsWith("    - ", StringComparison.Ordinal)).ToList();
+                System.Windows.MessageBox.Show(this,
+                    $"{manager.Ps3State.SkippedMods.Count} enabled mod(s) cannot be loaded by the PS3 port and were skipped:\n\n" +
+                    string.Join("\n", skipped.Take(30)) + (skipped.Count > 30 ? "\n..." : "") +
+                    "\n\nThe full list is in the Activity Log.",
+                    "PS3 Port: Mods Skipped", MessageBoxButton.OK, MessageBoxImage.Information);
+            }
+
             if (launchAfter)
             {
                 manager.LaunchGame();
-                FooterStatusText.Text = "Mods deployed & J-Project Re:+ Launcher started.";
+                FooterStatusText.Text = manager.IsPs3 ? "Mods deployed & PS3 port started." : "Mods deployed & J-Project Re:+ Launcher started.";
             }
         }
         catch (Exception ex)
@@ -758,6 +858,17 @@ public partial class MainWindow : Window
         manager.RefreshAll();
         BindAllUi();
         var v = manager.LastValidation;
+        if (manager.IsPs3)
+        {
+            if (v != null && v.IsValid)
+                AppendLog($"[{DateTime.Now:HH:mm:ss}] PS3 PORT OK: {v.TitleId} v{v.AppVersion}, {manager.AssetIndex.TotalCount:N0} disc CPK assets indexed, port {(manager.Ps3Info?.Built == true ? "built" : "NOT built yet (run run.cmd)")}.");
+            foreach (var err in v?.Errors ?? new List<string>()) AppendLog($"[{DateTime.Now:HH:mm:ss}] FAIL: {err}");
+            foreach (var w in v?.Warnings ?? new List<string>()) AppendLog($"[{DateTime.Now:HH:mm:ss}] WARN: {w}");
+            var portLog = manager.ReadPs3ModsLog();
+            AppendLog($"[{DateTime.Now:HH:mm:ss}] The port's own mod report from its last start ({portLog.Count} line(s), play_stderr.txt):");
+            foreach (var l in portLog) AppendLog("    " + l);
+            return;
+        }
         if (v != null && v.IsValid)
         {
             AppendLog($"[{DateTime.Now:HH:mm:ss}] INTEGRITY PASS: {v.TitleId} v{v.AppVersion}, eboot.bin SHA-256 verified, {manager.AssetIndex.TotalCount:N0} CPK assets intact.");
@@ -1036,10 +1147,23 @@ public partial class MainWindow : Window
     }
 
     private void OpenModsDir_Click(object sender, RoutedEventArgs e) => OpenInExplorer(manager.ModsDir);
-    private void OpenGameDir_Click(object sender, RoutedEventArgs e) { if (Directory.Exists(manager.Config.GameFolder)) OpenInExplorer(manager.Config.GameFolder); }
+    private void OpenGameDir_Click(object sender, RoutedEventArgs e)
+    {
+        string dir = manager.IsPs3 ? manager.Config.Ps3PortFolder : manager.Config.GameFolder;
+        if (Directory.Exists(dir)) OpenInExplorer(dir);
+    }
     private void OpenBackupsDir_Click(object sender, RoutedEventArgs e) => OpenInExplorer(manager.BackupsDir);
     private void OpenSaveDir_Click(object sender, RoutedEventArgs e)
     {
+        if (manager.IsPs3)
+        {
+            var pi = manager.Ps3Info;
+            if (pi == null || !Directory.Exists(pi.PortFolder)) return;
+            string root = pi.Portable ? pi.PortFolder : Ps3Port.AppDataDir;
+            string ps3Saves = Path.Combine(root, "hdd0", "home", "00000001", "savedata");
+            OpenInExplorer(Directory.Exists(ps3Saves) ? ps3Saves : root);
+            return;
+        }
         string saveDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "J-Project-REplus", "GlobalSigninPreview");

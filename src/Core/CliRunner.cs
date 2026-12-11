@@ -21,10 +21,60 @@ public static class CliRunner
         string cmd = args[0].ToLowerInvariant();
         switch (cmd)
         {
+            case "--target":
+            {
+                if (args.Length < 2 || (GameTargets.Normalize(args[1]) == GameTargets.Ps4 && !args[1].Equals("ps4", StringComparison.OrdinalIgnoreCase)))
+                {
+                    Console.WriteLine("Usage: JStarsModLoader.exe --target ps4|ps3 [ps3-port-folder]");
+                    return 2;
+                }
+                if (args.Length > 2) manager.Config.Ps3PortFolder = Path.GetFullPath(args[2]);
+                manager.SetTarget(args[1]);
+                manager.SaveConfig();
+                manager.RefreshAll();
+                Console.WriteLine($"Target      : {(manager.IsPs3 ? "PS3 port (JSP Fan Revival)" : "PS4 (J-Project Re:+)")}");
+                if (manager.IsPs3) Console.WriteLine($"PS3 Port    : {manager.Config.Ps3PortFolder}");
+                return 0;
+            }
+            case "--launch":
+            {
+                manager.LaunchGame();
+                return 0;
+            }
+            case "--convert-ps3":
+            {
+                if (args.Length < 2) { Console.WriteLine("Usage: JStarsModLoader.exe --convert-ps3 <mod folder name>"); return 2; }
+                var mod = manager.Mods.FirstOrDefault(m => string.Equals(m.FolderName, args[1], StringComparison.OrdinalIgnoreCase));
+                if (mod == null) { Console.WriteLine($"No mod folder named '{args[1]}'."); return 1; }
+                return manager.ConvertModToPs3(mod).Success ? 0 : 1;
+            }
+            case "--ps3-log":
+            {
+                var lines = manager.ReadPs3ModsLog();
+                foreach (var l in lines) Console.WriteLine(l);
+                Console.WriteLine($"({lines.Count} [mods] line(s) from the port's last start)");
+                return 0;
+            }
             case "--status":
             case "--verify":
             {
                 var v = manager.LastValidation!;
+                if (manager.IsPs3)
+                {
+                    var pi = manager.Ps3Info!;
+                    Console.WriteLine("Target      : PS3 port (JSP Fan Revival)");
+                    Console.WriteLine($"PS3 Port    : {pi.PortFolder}");
+                    Console.WriteLine($"Disc Folder : {pi.DiscFolder}");
+                    Console.WriteLine($"Validation  : {(v.IsValid ? "VALID" : "INVALID")} (TITLE_ID={v.TitleId}, APP_VER={v.AppVersion}, built={pi.Built}, larger-files patch={(pi.CanGrowArchives ? "active" : "no")})");
+                    foreach (var e in v.Errors) Console.WriteLine($"  ERROR: {e}");
+                    foreach (var w in v.Warnings) Console.WriteLine($"  WARN : {w}");
+                    Console.WriteLine($"CPK Assets  : {manager.AssetIndex.TotalCount:N0} across {manager.AssetIndex.Headers.Count} archives");
+                    Console.WriteLine($"Profile     : {manager.Config.ActiveProfile}");
+                    Console.WriteLine($"Mods        : {manager.Mods.Count} installed ({manager.Mods.Count(m => m.IsEnabled)} enabled), {manager.Conflicts.Count} conflict(s)");
+                    Console.WriteLine($"Deployed    : {(manager.Ps3State.Deployed ? $"YES ({manager.Ps3State.PortModIds.Count} port mod(s): {string.Join(", ", manager.Ps3State.PortModIds)})" : "NO (stock game)")}");
+                    return v.IsValid ? 0 : 1;
+                }
+                Console.WriteLine("Target      : PS4 (J-Project Re:+)");
                 Console.WriteLine($"Game Folder : {manager.Config.GameFolder}");
                 Console.WriteLine($"Launcher    : {manager.Config.LauncherExe}");
                 Console.WriteLine($"Validation  : {(v.IsValid ? "VALID" : "INVALID")} (TITLE_ID={v.TitleId}, APP_VER={v.AppVersion}, eboot_sha256_ok={v.EbootSha256Matches})");
@@ -103,7 +153,11 @@ public static class CliRunner
             default:
                 Console.WriteLine("J-Stars Victory VS+ Mod Loader CLI");
                 Console.WriteLine("  --status | --verify         Validate game, CPKs, and show mod status");
-                Console.WriteLine("  --deploy                    Deploy enabled mods");
+                Console.WriteLine("  --target ps4|ps3 [folder]   Switch the game target (ps3: the JSP Fan Revival port folder)");
+                Console.WriteLine("  --deploy                    Deploy enabled mods to the current target");
+                Console.WriteLine("  --launch                    Start the current target's launcher");
+                Console.WriteLine("  --ps3-log                   Show the PS3 port's [mods] report from its last start");
+                Console.WriteLine("  --convert-ps3 <mod folder>  Make a PS3 copy of a PS4 texture mod (needs the PS4 and PS3 folders)");
                 Console.WriteLine("  --restore                   Restore clean vanilla state");
                 Console.WriteLine("  --list-cpk [filter]         List indexed CPK assets");
                 Console.WriteLine("  --extract <asset> <out>     Extract a single asset from CPK");
