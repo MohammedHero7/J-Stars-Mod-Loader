@@ -61,13 +61,24 @@ public sealed class ModManager
     public string ModdedRuntimeSource => Path.Combine(RootDir, "runtime", "jstars_runtime_modded.exe");
     public string ConfigPath => Path.Combine(RootDir, "config.json");
     public string DeployStatePath => Path.Combine(RootDir, "deploy-state.json");
+    public string Ps3DeployStatePath => Path.Combine(RootDir, "deploy-state-ps3.json");
     public string GeneratedDir => Path.Combine(RootDir, "generated");
 
     public LoaderConfig Config { get; private set; } = new();
     public DeployState State { get; private set; } = new();
+    public Ps3DeployState Ps3State { get; private set; } = new();
+    /// <summary>The PS3 port install as last inspected (only when the target is the PS3 port).</summary>
+    public Ps3PortInfo? Ps3Info { get; private set; }
+    public bool IsPs3 => GameTargets.Normalize(Config.Target) == GameTargets.Ps3;
+
+    /// <summary>Deploy status of the current target, for the UI.</summary>
+    public bool IsDeployed => IsPs3 ? Ps3State.Deployed : State.Deployed;
+    public int DeployedModCount => IsPs3 ? Ps3State.PortModIds.Count : State.DeployedMods.Count;
+    public int DeployedFileCount => IsPs3 ? Ps3State.DeployedFileCount : State.DeployedLooseFiles.Count;
     public GameAssetIndex AssetIndex { get; private set; } = new();
     public GameValidationResult? LastValidation { get; private set; }
     public List<ModEntry> Mods { get; } = new();
+    private bool modsScanned;
     public List<ModConflict> Conflicts { get; } = new();
 
     public event Action<string>? Log;
@@ -110,9 +121,44 @@ public sealed class ModManager
             }
         }
 
-        EnsureActiveProfile();
-        if (configChanged) SaveConfig();
+        if (string.IsNullOrWhiteSpace(Config.Ps3PortFolder) || !Directory.Exists(Config.Ps3PortFolder))
+        {
+            string? port = Ps3Port.AutoDetectPortFolder(RootDir);
+            if (!string.IsNullOrWhiteSpace(port))
+            {
+                Config.Ps3PortFolder = port;
+                configChanged = true;
+                Emit($"Auto-detected PS3 port (JSP Fan Revival): {port}");
+            }
+        }
 
+        string normalizedTarget = GameTargets.Normalize(Config.Target);
+        if (Config.Target != normalizedTarget) { Config.Target = normalizedTarget; configChanged = true; }
+
+        EnsureActiveProfile();
+
+        // Save only after the mods are scanned: saving syncs the mod list into the active profile, and before the scan that
+        // list is empty (it used to wipe the profile's order and enabled mods whenever a path was auto-detected).
+        RefreshAll();
+        if (configChanged) SaveConfig();
+    }
+
+    public void SetTarget(string target)
+    {
+        string t = GameTargets.Normalize(target);
+        if (t == GameTargets.Normalize(Config.Target)) return;
+        Config.Target = t;
+        SaveConfig();
+        Emit(t == GameTargets.Ps3
+            ? "Target: PS3 port (JSP Fan Revival). Deploy writes mods to the port's mods folder; the PS4 game is left as it is."
+            : "Target: PS4 (J-Project Re:+). Deploy masks CPK entries in the PS4 game folder; the PS3 port is left as it is.");
+        RefreshAll();
+    }
+
+    public void SetPs3PortFolder(string folder)
+    {
+        Config.Ps3PortFolder = folder.Trim();
+        SaveConfig();
         RefreshAll();
     }
 
@@ -142,6 +188,7 @@ public sealed class ModManager
 
     public void LoadDeployState()
     {
+        LoadPs3DeployState();
         if (File.Exists(DeployStatePath))
         {
             try
@@ -157,6 +204,22 @@ public sealed class ModManager
     }
 
     private void SaveDeployState() => WriteJsonAtomic(DeployStatePath, State);
+
+    private void LoadPs3DeployState()
+    {
+        Ps3State = new Ps3DeployState();
+        if (!File.Exists(Ps3DeployStatePath)) return;
+        try
+        {
+            Ps3State = JsonSerializer.Deserialize<Ps3DeployState>(File.ReadAllText(Ps3DeployStatePath), JsonOpts) ?? new Ps3DeployState();
+        }
+        catch
+        {
+            Ps3State = new Ps3DeployState();
+        }
+    }
+
+    private void SavePs3DeployState() => WriteJsonAtomic(Ps3DeployStatePath, Ps3State);
 
     public ModProfile GetActiveProfile()
     {
@@ -240,6 +303,29 @@ public sealed class ModManager
 
     public void RefreshAll()
     {
+        if (IsPs3)
+        {
+            var info = Ps3Port.Inspect(Config.Ps3PortFolder);
+            Ps3Info = info;
+            ReconcilePs3State(info);
+            LastValidation = new GameValidationResult(info.IsValid, info.TitleId, info.AppVersion, info.IsValid, "",
+                new List<string>(info.Errors), new List<string>(info.Warnings));
+            if (Directory.Exists(info.DataDir))
+            {
+                var sw0 = Stopwatch.StartNew();
+                AssetIndex = GameAssetIndex.LoadFromDir(info.DataDir, Ps3Port.Cpks, tocBackupDir: null);
+                sw0.Stop();
+                Emit($"Indexed {AssetIndex.TotalCount:N0} PS3 CPK assets across {AssetIndex.Headers.Count} archives in {sw0.ElapsedMilliseconds} ms ({info.TitleId}).");
+            }
+            else
+            {
+                AssetIndex = new GameAssetIndex();
+            }
+            ScanMods();
+            return;
+        }
+
+        Ps3Info = null;
         LastValidation = GameSpec.ValidateGameFolder(Config.GameFolder);
         if (!string.IsNullOrWhiteSpace(Config.GameFolder) && Directory.Exists(GameSpec.GetDataPs4Dir(Config.GameFolder)))
         {
@@ -270,6 +356,7 @@ public sealed class ModManager
 
         Mods.Clear();
         Mods.AddRange(discovered);
+        modsScanned = true;
         ApplyActiveProfileToMods();
         RecalculateConflicts();
     }
@@ -328,7 +415,7 @@ public sealed class ModManager
             var resolved = AssetIndex.ResolveModFile(rel);
             long modLen = new FileInfo(file).Length;
             long origLen = resolved.CpkEntry?.FileSize ?? 0;
-            if (resolved.Kind == AssetTargetKind.VanillaLooseFile && !string.IsNullOrWhiteSpace(Config.GameFolder))
+            if (resolved.Kind == AssetTargetKind.VanillaLooseFile && !IsPs3 && !string.IsNullOrWhiteSpace(Config.GameFolder))
             {
                 string origLoose = Path.Combine(GameSpec.GetDataPs4Dir(Config.GameFolder), resolved.CanonicalRelativePath.Replace('/', Path.DirectorySeparatorChar));
                 if (File.Exists(origLoose)) origLen = new FileInfo(origLoose).Length;
@@ -494,6 +581,7 @@ public sealed class ModManager
 
     public void SyncModsToActiveProfile()
     {
+        if (!modsScanned) return;   // the in-memory list is not the mods folder yet: keep the saved profile as it is
         var profile = GetActiveProfile();
         profile.Order = Mods.Select(m => m.FolderName).ToList();
         profile.Enabled = Mods.Where(m => m.IsEnabled).Select(m => m.FolderName).ToList();
@@ -840,6 +928,7 @@ public sealed class ModManager
 
     public DeployReport Deploy()
     {
+        if (IsPs3) return DeployPs3();
         var messages = new List<string>();
         if (IsGameRuntimeRunning())
         {
@@ -869,7 +958,14 @@ public sealed class ModManager
         }
 
         // Step 3: Split enabled mods into static replacements vs dynamic Add-on Characters & Add-on Maps
-        var enabledMods = Mods.Where(m => m.IsEnabled).ToList();
+        // PS3 conversions (platform "ps3") hold PS3-format files: on the PS4 game they would break the archives' contents, so they are skipped.
+        foreach (var ps3Only in Mods.Where(m => m.IsEnabled && string.Equals(m.Manifest.Platform, "ps3", StringComparison.OrdinalIgnoreCase)))
+        {
+            string skip = $"SKIPPED '{ps3Only.Name}': it is a PS3-format mod (for the PS3 port target), not for the PS4 game.";
+            messages.Add(skip);
+            Emit(skip);
+        }
+        var enabledMods = Mods.Where(m => m.IsEnabled && !string.Equals(m.Manifest.Platform, "ps3", StringComparison.OrdinalIgnoreCase)).ToList();
         var replacementMods = enabledMods.Where(m => !m.IsAddon).ToList();
         var addonChars = enabledMods.Where(m => m.IsAddonCharacter).ToList();
         var addonMaps = enabledMods.Where(m => m.IsAddonMap).ToList();
@@ -1118,6 +1214,406 @@ public sealed class ModManager
         return new DeployReport(true, enabledMods.Count, deployedFiles + addonChars.Count + addonMaps.Count, totalMasked, modifiedCpks, messages);
     }
 
+    private DeployReport DeployPs3()
+    {
+        var info = Ps3Port.Inspect(Config.Ps3PortFolder);
+        Ps3Info = info;
+        var result = Ps3Port.Deploy(info, AssetIndex, Mods, Config.UseHardlinks, Ps3State, Config.ActiveProfile, Emit);
+        if (result.Success)
+        {
+            Ps3State = result.State;
+            SavePs3DeployState();
+            SaveConfig();
+        }
+        return new DeployReport(result.Success, result.State.PortModIds.Count, result.DeployedFileCount, 0, 0, result.Messages);
+    }
+
+    /// <summary>
+    /// The saved PS3 deploy state only counts the port mod folders that are still there (the port folder may have been
+    /// reinstalled, moved, or cleaned by hand), so the "MODDED" badge never claims mods the port will not load.
+    /// </summary>
+    private void ReconcilePs3State(Ps3PortInfo info)
+    {
+        if (!Ps3State.Deployed && Ps3State.PortModIds.Count == 0) return;
+        bool samePort = string.Equals(Path.GetFullPath(Ps3State.PortFolder.Length > 0 ? Ps3State.PortFolder : "."),
+                                      string.IsNullOrWhiteSpace(info.PortFolder) ? "" : Path.GetFullPath(info.PortFolder),
+                                      StringComparison.OrdinalIgnoreCase);
+        var present = samePort
+            ? Ps3State.PortModIds.Where(id => File.Exists(Path.Combine(info.ModsDir, id, Ps3Port.MarkerFileName))).ToList()
+            : new List<string>();
+        if (present.Count == Ps3State.PortModIds.Count && samePort) return;
+        if (present.Count == 0)
+        {
+            if (Ps3State.Deployed) Emit("The PS3 port no longer has the mods of the last Deploy (folder changed or cleaned): state reset to stock.");
+            Ps3State = new Ps3DeployState();
+        }
+        else
+        {
+            Ps3State.PortModIds = present;
+        }
+        SavePs3DeployState();
+    }
+
+    public sealed record ConvertReport(bool Success, ModEntry? Created, List<string> Messages);
+
+    /// <summary>
+    /// Makes a PS3 copy of a PS4 texture mod: every changed texture in its "_v" packs is converted to the PS3 layout (Ps3Convert) and the
+    /// result is a new replacement mod "&lt;folder&gt;-PS3" next to it. Needs both games: the PS4 folder (the vanilla PS4 files describe where
+    /// the mod's textures are) and the PS3 port's disc. Files that are the same on both platforms (sound banks) are copied; model geometry
+    /// ("_i" packs, changed models in "_m" packs) is not converted and is reported.
+    /// </summary>
+    public ConvertReport ConvertModToPs3(ModEntry mod)
+    {
+        var msgs = new List<string>();
+        void Say(string m) { msgs.Add(m); Emit(m); }
+        var ps3 = Ps3Port.Inspect(Config.Ps3PortFolder);
+        if (!ps3.IsValid) { Say("ERROR: the PS3 port folder is not set or not valid (Settings): " + string.Join(" ", ps3.Errors)); return new ConvertReport(false, null, msgs); }
+        var ps4Check = GameSpec.ValidateGameFolder(Config.GameFolder);
+        if (!Directory.Exists(GameSpec.GetDataPs4Dir(Config.GameFolder)))
+        {
+            Say("ERROR: converting needs the PS4 game folder too (Settings, PS4 target): its vanilla files say where the mod's textures are.");
+            return new ConvertReport(false, null, msgs);
+        }
+        if (!ps4Check.IsValid) foreach (var w in ps4Check.Errors) Say("WARNING (PS4 folder): " + w);
+
+        var idx3 = IsPs3 && AssetIndex.TotalCount > 0 ? AssetIndex : GameAssetIndex.LoadFromDir(ps3.DataDir, Ps3Port.Cpks, null);
+        var idx4 = !IsPs3 && AssetIndex.TotalCount > 0 ? AssetIndex : GameAssetIndex.Load(Config.GameFolder, TocBackupDir);
+        byte[] Read(CpkFileEntry e)
+        {
+            var b = new byte[e.FileSize];
+            using var fs = new FileStream(e.CpkFullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            fs.Seek(e.AbsoluteOffset, SeekOrigin.Begin);
+            fs.ReadExactly(b, 0, b.Length);
+            return b;
+        }
+
+        var outputs = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+        var byTarget = mod.Files.GroupBy(f => f.NormalizedTargetKey).ToDictionary(g => g.Key, g => g.First());
+        var doneModelStems = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var f in byTarget.Values)
+        {
+            string rel = f.TargetRelativePath.Replace('\\', '/');
+            if (!idx3.TryResolveRelativePath(rel, out var e3) || e3 == null) { Say($"  {rel}: not on the PS3 disc, skipped"); continue; }
+            byte[] modRaw = File.ReadAllBytes(f.SourceFullPath);
+            byte[] modDec;
+            try { modDec = SrdPack.Unwrap(modRaw); } catch (Exception ex) { Say($"  {rel}: cannot read it ({ex.Message}), skipped"); continue; }
+            if (!Ps3Convert.IsPs4Pack(modDec))
+            {
+                if (Ps3Port.SniffPlatform(f.SourceFullPath) == AssetPlatform.Ps3 || rel.EndsWith(".acb", StringComparison.OrdinalIgnoreCase) || rel.EndsWith(".awb", StringComparison.OrdinalIgnoreCase))
+                {
+                    outputs[e3.RelativePath] = modRaw;
+                    Say($"  {rel}: same format on both platforms, copied");
+                }
+                else Say($"  {rel}: not a pack this tool converts, skipped");
+                continue;
+            }
+            if (rel.StartsWith("map/battle_map/", StringComparison.OrdinalIgnoreCase) && rel.EndsWith("_param_m.pak", StringComparison.OrdinalIgnoreCase))
+            {
+                // A stage's parameters (start positions, breakable objects, ...): data files and node scenes, converted where they line up.
+                string stem = rel[..^"_m.pak".Length];
+                if (!doneModelStems.Add(stem.ToLowerInvariant())) continue;
+                ConvertNestedPair(stem, byTarget, idx3, idx4, Read, outputs, Say);
+                continue;
+            }
+            if (rel.StartsWith("map/battle_map/", StringComparison.OrdinalIgnoreCase) && !rel.Contains("_param_", StringComparison.OrdinalIgnoreCase) &&
+                (rel.EndsWith("_m.pak", StringComparison.OrdinalIgnoreCase) || rel.EndsWith("_v.pak", StringComparison.OrdinalIgnoreCase)))
+            {
+                // A stage: its scenes (meshes, collision) and textures, the _m and _v packs together, once per stem.
+                string stem = rel[..^"_m.pak".Length];
+                if (!doneModelStems.Add(stem.ToLowerInvariant())) continue;
+                ConvertStagePair(stem, byTarget, idx3, idx4, Read, outputs, Say);
+                continue;
+            }
+            if ((rel.EndsWith("_m.pak", StringComparison.OrdinalIgnoreCase) || rel.EndsWith("_v.pak", StringComparison.OrdinalIgnoreCase)) &&
+                IsNestedPair(rel[..^"_m.pak".Length], idx3, Read))
+            {
+                // Packs in packs (battle_character: effects, battle HUD): converted together, once per stem.
+                string stem = rel[..^"_m.pak".Length];
+                if (!doneModelStems.Add(stem.ToLowerInvariant())) continue;
+                ConvertNestedPair(stem, byTarget, idx3, idx4, Read, outputs, Say);
+                continue;
+            }
+            if (rel.EndsWith("_m.pak", StringComparison.OrdinalIgnoreCase) || rel.EndsWith("_i.pak", StringComparison.OrdinalIgnoreCase))
+            {
+                // A model: its "_m" (description) and "_i" (geometry) packs are converted together, once per stem.
+                string stem = rel[..^"_m.pak".Length];
+                if (!doneModelStems.Add(stem.ToLowerInvariant())) continue;
+                ConvertModelPair(stem, byTarget, idx3, idx4, Read, outputs, Say);
+                continue;
+            }
+            if (!rel.EndsWith("_v.pak", StringComparison.OrdinalIgnoreCase))
+            {
+                Say($"  {rel}: not a pack this tool converts, skipped");
+                continue;
+            }
+            string mrel = rel[..^"_v.pak".Length] + "_m.pak";
+            if (!idx3.TryResolveRelativePath(mrel, out var m3) || m3 == null || !idx4.TryResolveRelativePath(mrel, out var m4) || m4 == null ||
+                !idx4.TryResolveRelativePath(rel, out var e4) || e4 == null)
+            {
+                Say($"  {rel}: its texture table ({mrel}) is not on both discs, skipped");
+                continue;
+            }
+            byte[] ps4ModM = byTarget.TryGetValue(mrel.ToLowerInvariant(), out var modM) ? SrdPack.Unwrap(File.ReadAllBytes(modM.SourceFullPath)) : SrdPack.Unwrap(Read(m4));
+            try
+            {
+                byte[] ps3VanVRaw = Read(e3);
+                var r = Ps3Convert.ConvertTexturePack(modDec, SrdPack.Unwrap(Read(e4)), ps4ModM, SrdPack.Unwrap(Read(m4)), SrdPack.Unwrap(ps3VanVRaw), SrdPack.Unwrap(Read(m3)));
+                foreach (var n in r.Notes) Say($"    {n}");
+                if (r.TexturesConverted == 0) { Say($"  {rel}: no changed texture found, skipped"); continue; }
+                byte[] packed = Ps3Convert.CompressLike(r.Ps3Decompressed, ps3VanVRaw);
+                outputs[e3.RelativePath] = packed;
+                Say($"  {rel}: {r.TexturesConverted} texture(s) converted, {r.TexturesKept} kept from the PS3 disc ({ModFileMapping.FormatBytes(packed.Length)}, PS3 original {ModFileMapping.FormatBytes(ps3VanVRaw.Length)})");
+            }
+            catch (Exception ex)
+            {
+                Say($"  {rel}: conversion failed ({ex.Message}), skipped");
+            }
+        }
+        if (outputs.Count == 0)
+        {
+            Say($"Nothing of '{mod.Name}' could be converted to PS3.");
+            return new ConvertReport(false, null, msgs);
+        }
+
+        string folder = UniqueModFolderName(mod.FolderName + "-PS3");
+        string dir = Path.Combine(ModsDir, folder);
+        Directory.CreateDirectory(dir);
+        foreach (var (rel, bytes) in outputs)
+        {
+            string dest = Path.Combine(dir, rel.Replace('/', Path.DirectorySeparatorChar));
+            Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
+            File.WriteAllBytes(dest, bytes);
+        }
+        foreach (var media in new[] { mod.LogoPath, mod.BannerPath })
+            if (!string.IsNullOrWhiteSpace(media) && File.Exists(media)) File.Copy(media, Path.Combine(dir, Path.GetFileName(media)), overwrite: true);
+        WriteJsonAtomic(Path.Combine(dir, "mod.json"), new ModManifest
+        {
+            Id = SanitizeId(folder),
+            Name = mod.Name + " (PS3)",
+            Version = mod.Version,
+            Author = mod.Author,
+            Category = mod.Category,
+            Description = $"PS3 conversion of '{mod.Name}' made by the Mod Loader." +
+                          (mod.IsAddonCharacter ? " On the PS3 port it is an added fighter (slot 19, 20 or 21) after its base fighter." :
+                           mod.IsAddonMap ? " On the PS3 port it is an added stage in Stage Select, after the stock stages." : "") +
+                          (string.IsNullOrWhiteSpace(mod.Description) ? "" : " " + mod.Description),
+            ModType = mod.IsAddonCharacter ? "character" : mod.IsAddonMap ? "map" : "replacement",
+            BaseCharacterId = mod.Manifest.BaseCharacterId,
+            BaseMapId = mod.Manifest.BaseMapId,
+            DisplayName = mod.Manifest.DisplayName,
+            Logo = mod.LogoPath != null ? Path.GetFileName(mod.LogoPath) : "",
+            Banner = mod.BannerPath != null ? Path.GetFileName(mod.BannerPath) : "",
+            Platform = "ps3",
+        });
+        ScanMods();
+        SaveConfig();
+        var created = Mods.FirstOrDefault(m => string.Equals(m.FolderName, folder, StringComparison.OrdinalIgnoreCase));
+        Say($"Created PS3 mod '{folder}' ({outputs.Count} file(s)). Enable it and deploy with the PS3 target.");
+        return new ConvertReport(true, created, msgs);
+    }
+
+    /// <summary>
+    /// A stage's "_m"/"_v" pair (map/battle_map/mapNN): the changed textures of its "_v" pack (Ps3Convert.ConvertTexturePack, in place), then
+    /// every scene (.srd + .srdv) the mod changed (Ps3ModelConvert.ConvertScene: meshes appended to the scene's .srdv, collision converted).
+    /// </summary>
+    private static void ConvertStagePair(string stem, Dictionary<string, ModFileMapping> byTarget, GameAssetIndex idx3, GameAssetIndex idx4,
+        Func<CpkFileEntry, byte[]> read, Dictionary<string, byte[]> outputs, Action<string> say)
+    {
+        string mrel = stem + "_m.pak", vrel = stem + "_v.pak";
+        if (!idx3.TryResolveRelativePath(mrel, out var m3) || m3 == null || !idx4.TryResolveRelativePath(mrel, out var m4) || m4 == null ||
+            !idx3.TryResolveRelativePath(vrel, out var v3) || v3 == null || !idx4.TryResolveRelativePath(vrel, out var v4) || v4 == null)
+        {
+            say($"  {stem}_m/_v.pak: this stage is not on both discs, skipped");
+            return;
+        }
+        try
+        {
+            byte[] m3Raw = read(m3), v3Raw = read(v3);
+            byte[] van3M = SrdPack.Unwrap(m3Raw), van3V = SrdPack.Unwrap(v3Raw);
+            byte[] van4M = SrdPack.Unwrap(read(m4)), van4V = SrdPack.Unwrap(read(v4));
+            byte[] mod4M = byTarget.TryGetValue(mrel.ToLowerInvariant(), out var fm) ? SrdPack.Unwrap(File.ReadAllBytes(fm.SourceFullPath)) : van4M;
+            byte[] mod4V = byTarget.TryGetValue(vrel.ToLowerInvariant(), out var fv) ? SrdPack.Unwrap(File.ReadAllBytes(fv.SourceFullPath)) : van4V;
+
+            // 1. textures (in place, at the PS3 records' sizes)
+            byte[] newV = van3V;
+            int tex = 0;
+            var tr = Ps3Convert.ConvertTexturePack(mod4V, van4V, mod4M, van4M, van3V, van3M);
+            if (tr.TexturesConverted > 0) { newV = tr.Ps3Decompressed; tex = tr.TexturesConverted; }
+            foreach (var n in tr.Notes.Where(n => !n.Contains("outside the textures") && !n.Contains("not in the mod's texture table") && !n.Contains(".pak:")).Take(10))
+                say($"    {n}");
+
+            // 2. scenes
+            var p4m = Ps3Convert.ParsePack(mod4M)!; var p4vm = Ps3Convert.ParsePack(van4M)!; var p3m = Ps3Convert.ParsePack(van3M)!;
+            var p4v = Ps3Convert.ParsePack(mod4V)!; var p4vv = Ps3Convert.ParsePack(van4V)!; var p3v = Ps3Convert.ParsePack(newV)!;
+            var repM = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+            var repV = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+            int meshes = 0, blocks = 0, scenes = 0;
+            foreach (var e3 in p3m.Entries.Where(e => e.Size > 0 && e.Name.EndsWith(".srd", StringComparison.OrdinalIgnoreCase)))
+            {
+                string n4 = Ps3Convert.ToPs4Name(e3.Name);
+                if (n4.EndsWith("_texture.srd", StringComparison.OrdinalIgnoreCase) || n4.EndsWith("_shader.srd", StringComparison.OrdinalIgnoreCase)) continue;
+                var em = p4m.Find(n4); var ev = p4vm.Find(n4);
+                var emv = p4v.Find(n4 + "v"); var evv = p4vv.Find(n4 + "v"); var e3v = p3v.Find(e3.Name + "v");
+                if (em == null || ev == null || emv == null || evv == null || e3v == null) continue;
+                byte[] mSrd = p4m.Bytes(em), vSrd = p4vm.Bytes(ev), mSrdv = p4v.Bytes(emv), vSrdv = p4vv.Bytes(evv);
+                if (mSrd.AsSpan().SequenceEqual(vSrd) && mSrdv.AsSpan().SequenceEqual(vSrdv)) continue;
+                try
+                {
+                    var r = Ps3ModelConvert.ConvertScene(mSrd, mSrdv, vSrd, vSrdv, p3m.Bytes(e3), p3v.Bytes(e3v));
+                    foreach (var n in r?.Notes.Take(12) ?? Enumerable.Empty<string>()) say($"    {e3.Name}: {n}");
+                    if (r == null) continue;
+                    repM[e3.Name] = r.Ps3Srd;
+                    repV[e3v.Name] = r.Ps3Srdv;
+                    meshes += r.Meshes; blocks += r.Blocks; scenes++;
+                }
+                catch (Exception ex) { say($"    {e3.Name}: not converted ({ex.Message})"); }
+            }
+            byte[] outM = repM.Count > 0 ? Ps3ModelConvert.RebuildPs3Pack(van3M, repM) : van3M;
+            byte[] outV = repV.Count > 0 ? Ps3ModelConvert.RebuildPs3Pack(newV, repV) : newV;
+            if (repM.Count > 0) outputs[m3.RelativePath] = Ps3Convert.CompressLike(outM, m3Raw);
+            if (repV.Count > 0 || tex > 0) outputs[v3.RelativePath] = Ps3Convert.CompressLike(outV, v3Raw);
+            say(scenes == 0 && tex == 0
+                ? $"  {stem}_m/_v.pak: nothing the converter could carry over"
+                : $"  {stem}_m/_v.pak: {scenes} scene(s) ({meshes} mesh(es), {blocks} data/collision block(s)) and {tex} texture(s) converted (PS3 _v {ModFileMapping.FormatBytes(outV.Length)}, original {ModFileMapping.FormatBytes(van3V.Length)} unpacked)");
+        }
+        catch (Exception ex)
+        {
+            say($"  {stem}_m/_v.pak: conversion failed ({ex.Message}), skipped");
+        }
+    }
+
+    /// <summary>True when the PS3 disc's "_m" pack of this stem holds packs (effect packs, image packs) rather than files.</summary>
+    private static bool IsNestedPair(string stem, GameAssetIndex idx3, Func<CpkFileEntry, byte[]> read)
+    {
+        if (!idx3.TryResolveRelativePath(stem + "_m.pak", out var m3) || m3 == null) return false;
+        try
+        {
+            var dec = SrdPack.Unwrap(read(m3));
+            var pk = Ps3Convert.ParsePack(dec);
+            // a model pack also holds a few small packs (color_effect_*, voice streams) next to its .srd models: it stays a model
+            return pk != null && pk.Entries.Any(e => e.Name.EndsWith(".pak", StringComparison.OrdinalIgnoreCase)) &&
+                   !pk.Entries.Any(e => e.Size > 0 && e.Name.EndsWith(".srd", StringComparison.OrdinalIgnoreCase));
+        }
+        catch { return false; }
+    }
+
+    /// <summary>A "_m"/"_v" pair of nested packs (Ps3Convert.ConvertNestedPair): effect colors and textures at any depth.</summary>
+    private static void ConvertNestedPair(string stem, Dictionary<string, ModFileMapping> byTarget, GameAssetIndex idx3, GameAssetIndex idx4,
+        Func<CpkFileEntry, byte[]> read, Dictionary<string, byte[]> outputs, Action<string> say)
+    {
+        string mrel = stem + "_m.pak", vrel = stem + "_v.pak";
+        if (!idx3.TryResolveRelativePath(mrel, out var m3) || m3 == null || !idx4.TryResolveRelativePath(mrel, out var m4) || m4 == null)
+        {
+            say($"  {mrel}: not on both discs, skipped");
+            return;
+        }
+        idx3.TryResolveRelativePath(vrel, out var v3); idx4.TryResolveRelativePath(vrel, out var v4);
+        byte[] m3Raw = read(m3);
+        byte[] van4M = SrdPack.Unwrap(read(m4));
+        byte[] mod4M = byTarget.TryGetValue(mrel.ToLowerInvariant(), out var fm) ? SrdPack.Unwrap(File.ReadAllBytes(fm.SourceFullPath)) : van4M;
+        byte[]? v3Raw = v3 != null ? read(v3) : null;
+        byte[]? van4V = v4 != null ? SrdPack.Unwrap(read(v4)) : null;
+        byte[]? mod4V = byTarget.TryGetValue(vrel.ToLowerInvariant(), out var fv) ? SrdPack.Unwrap(File.ReadAllBytes(fv.SourceFullPath)) : van4V;
+        try
+        {
+            var r = Ps3Convert.ConvertNestedPair(mod4M, van4M, SrdPack.Unwrap(m3Raw), mod4V, van4V, v3Raw != null ? SrdPack.Unwrap(v3Raw) : null);
+            foreach (var n in r.Notes.Take(30)) say($"    {n}");
+            if (r.Notes.Count > 30) say($"    ... and {r.Notes.Count - 30} more note(s)");
+            if (r.Ps3M != null) outputs[m3.RelativePath] = Ps3Convert.CompressLike(r.Ps3M, m3Raw);
+            if (r.Ps3V != null && v3 != null) outputs[v3.RelativePath] = Ps3Convert.CompressLike(r.Ps3V, v3Raw!);
+            say(r.Ps3M == null && r.Ps3V == null
+                ? $"  {stem}_m/_v.pak: nothing the converter could carry over"
+                : $"  {stem}_m/_v.pak: {r.DataFiles} effect file(s) and {r.Textures} texture(s) converted");
+        }
+        catch (Exception ex)
+        {
+            say($"  {stem}_m/_v.pak: conversion failed ({ex.Message}), skipped");
+        }
+    }
+
+    /// <summary>
+    /// One model ("_m" + "_i" packs): every model .srd the mod changed (or whose .srdi it changed) is converted with Ps3ModelConvert against
+    /// the PS3 disc's model, and both PS3 packs are rebuilt. The mod's own pack is used where it ships one, else the vanilla PS4 one.
+    /// </summary>
+    private static void ConvertModelPair(string stem, Dictionary<string, ModFileMapping> byTarget, GameAssetIndex idx3, GameAssetIndex idx4,
+        Func<CpkFileEntry, byte[]> read, Dictionary<string, byte[]> outputs, Action<string> say)
+    {
+        string mrel = stem + "_m.pak", irel = stem + "_i.pak";
+        if (!idx3.TryResolveRelativePath(mrel, out var m3) || m3 == null || !idx4.TryResolveRelativePath(mrel, out var m4) || m4 == null ||
+            !idx3.TryResolveRelativePath(irel, out var i3) || i3 == null || !idx4.TryResolveRelativePath(irel, out var i4) || i4 == null)
+        {
+            say($"  {stem}_m/_i.pak: this model is not on both discs, skipped");
+            return;
+        }
+        byte[] van3MRaw = read(m3), van3IRaw = read(i3);
+        byte[] van3M = SrdPack.Unwrap(van3MRaw), van3I = SrdPack.Unwrap(van3IRaw);
+        byte[] van4M = SrdPack.Unwrap(read(m4)), van4I = SrdPack.Unwrap(read(i4));
+        byte[] mod4M = byTarget.TryGetValue(mrel.ToLowerInvariant(), out var fm) ? SrdPack.Unwrap(File.ReadAllBytes(fm.SourceFullPath)) : van4M;
+        byte[] mod4I = byTarget.TryGetValue(irel.ToLowerInvariant(), out var fi) ? SrdPack.Unwrap(File.ReadAllBytes(fi.SourceFullPath)) : van4I;
+        var pm = Ps3Convert.ParsePack(mod4M); var pv = Ps3Convert.ParsePack(van4M); var p3m = Ps3Convert.ParsePack(van3M);
+        var pmi = Ps3Convert.ParsePack(mod4I); var pvi = Ps3Convert.ParsePack(van4I); var p3i = Ps3Convert.ParsePack(van3I);
+        if (pm == null || pv == null || p3m == null || pmi == null || pvi == null || p3i == null || pm.BigEndian || !p3m.BigEndian)
+        {
+            say($"  {stem}_m/_i.pak: not the expected PS4 / PS3 packs, skipped");
+            return;
+        }
+
+        var newM = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+        var newI = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+        int models = 0;
+        foreach (var e3 in p3m.Entries.Where(e => e.Size > 0 && e.Name.EndsWith(".srd", StringComparison.OrdinalIgnoreCase)))
+        {
+            string n4 = Ps3Convert.ToPs4Name(e3.Name);
+            var em = pm.Find(n4); var ev = pv.Find(n4);
+            if (em == null || ev == null) continue;
+            var ei3 = p3i.Find(e3.Name + "i"); var emi = pmi.Find(n4 + "i"); var evi = pvi.Find(n4 + "i");
+            bool srdChanged = !pm.Bytes(em).AsSpan().SequenceEqual(pv.Bytes(ev));
+            bool srdiChanged = emi != null && evi != null && !pmi.Bytes(emi).AsSpan().SequenceEqual(pvi.Bytes(evi));
+            if (!srdChanged && !srdiChanged) continue;
+            if (e3.Name.Contains("_texture", StringComparison.OrdinalIgnoreCase)) continue;   // texture tables: read by the "_v" conversion
+            if (ei3 == null || emi == null || emi.Size == 0)
+            {
+                say($"    {e3.Name}: changed by the mod but not a model this tool converts, kept vanilla");
+                continue;
+            }
+            try
+            {
+                var r = Ps3ModelConvert.ConvertModel(pm.Bytes(em), pmi.Bytes(emi), pv.Bytes(ev), p3m.Bytes(e3));
+                newM[e3.Name] = r.Ps3Srd;
+                newI[ei3.Name] = r.Ps3Srdi;
+                models++;
+                foreach (var n in r.Notes) say($"    {n}");
+                say($"    {e3.Name}: {r.Meshes} mesh(es) converted (geometry {ModFileMapping.FormatBytes(r.Ps3Srdi.Length)}, PS3 original {ModFileMapping.FormatBytes(ei3.Size)})");
+            }
+            catch (Exception ex)
+            {
+                say($"    {e3.Name}: not converted ({ex.Message})");
+            }
+        }
+        foreach (var em in pm.Entries.Where(e => e.Size > 0 && !e.Name.EndsWith(".srd", StringComparison.OrdinalIgnoreCase)))
+        {
+            var ev = pv.Find(em.Name);
+            if (ev == null || !pm.Bytes(em).AsSpan().SequenceEqual(pv.Bytes(ev)))
+                say($"    {em.Name}: changed by the mod, not converted (kept vanilla)");
+        }
+        if (models == 0)
+        {
+            say($"  {stem}_m/_i.pak: no changed model could be converted, skipped");
+            return;
+        }
+        outputs[m3.RelativePath] = Ps3Convert.CompressLike(Ps3ModelConvert.RebuildPs3Pack(van3M, newM), van3MRaw);
+        outputs[i3.RelativePath] = Ps3Convert.CompressLike(Ps3ModelConvert.RebuildPs3Pack(van3I, newI), van3IRaw);
+        say($"  {stem}_m/_i.pak: {models} model(s) converted ({ModFileMapping.FormatBytes(outputs[m3.RelativePath].Length)} + " +
+            $"{ModFileMapping.FormatBytes(outputs[i3.RelativePath].Length)}; PS3 originals {ModFileMapping.FormatBytes(van3MRaw.Length)} + {ModFileMapping.FormatBytes(van3IRaw.Length)})");
+    }
+
+    /// <summary>The port's own "[mods] ..." report from its last start (PS3 target only).</summary>
+    public List<string> ReadPs3ModsLog()
+    {
+        var info = Ps3Info ?? Ps3Port.Inspect(Config.Ps3PortFolder);
+        return Ps3Port.ReadModsLog(info);
+    }
+
     public bool HasModdedRuntimeBinary => File.Exists(ModdedRuntimeSource);
 
     public bool IsModdedRuntimeActive()
@@ -1182,6 +1678,23 @@ public sealed class ModManager
 
     public DeployReport RestoreVanilla()
     {
+        if (IsPs3)
+        {
+            var info = Ps3Port.Inspect(Config.Ps3PortFolder);
+            if (Ps3Port.IsGameRunning(info.PortFolder))
+            {
+                string err = "The PS3 port's game is running! Close the game before restoring vanilla.";
+                Emit("ERROR: " + err);
+                return new DeployReport(false, 0, 0, 0, 0, new List<string> { err });
+            }
+            var ps3Msgs = string.IsNullOrWhiteSpace(info.PortFolder) || !Directory.Exists(info.PortFolder)
+                ? new List<string> { "PS3 port folder is not set; nothing to restore." }
+                : Ps3Port.Restore(info, Ps3State, Emit);
+            Ps3State = new Ps3DeployState();
+            SavePs3DeployState();
+            return new DeployReport(true, 0, 0, 0, 0, ps3Msgs);
+        }
+
         if (IsGameRuntimeRunning())
         {
             string err = "jstars_runtime.exe is currently running! Close the game before restoring vanilla.";
@@ -1296,6 +1809,14 @@ public sealed class ModManager
 
     public void LaunchGame()
     {
+        if (IsPs3)
+        {
+            var info = Ps3Port.Inspect(Config.Ps3PortFolder);
+            Ps3Port.Launch(info);
+            Emit($"Launched the PS3 port ({Ps3Port.LauncherName}).");
+            return;
+        }
+
         if (string.IsNullOrWhiteSpace(Config.LauncherExe) || !File.Exists(Config.LauncherExe))
             throw new FileNotFoundException("J-Project-REplus-Launcher.exe path is not configured or does not exist.");
 
@@ -1311,7 +1832,7 @@ public sealed class ModManager
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool CreateHardLinkW(string lpFileName, string lpExistingFileName, IntPtr lpSecurityAttributes);
 
-    private static void DeploySingleFile(string source, string destination, bool preferHardlink)
+    internal static void DeploySingleFile(string source, string destination, bool preferHardlink)
     {
         if (preferHardlink &&
             string.Equals(Path.GetPathRoot(source), Path.GetPathRoot(destination), StringComparison.OrdinalIgnoreCase))

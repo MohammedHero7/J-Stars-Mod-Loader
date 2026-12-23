@@ -18,6 +18,7 @@ mods/
 backups/
 config.json
 deploy-state.json
+deploy-state-ps3.json
 update-repo.txt
 
 # Generated merged UI packs (rebuilt on every Deploy)

@@ -1,7 +1,7 @@
 ![J-Stars Victory VS+ Mod Loader](JStars-ModLoader-Discord-Banner.jpg)
 
 # J-Stars Victory VS+ Mod Loader (v1.2.0)
-**For PS4 `CUSA01593` v01.02 + J-Project Re:+ (Offline)**
+**For PS4 `CUSA01593` v01.02 + J-Project Re:+ (Offline), and the PS3 port J-Stars Victory VS-EX: Fan Revival (`BLUS31519`)**
 
 > **Download the latest ready-to-run build:** [GitHub Releases](https://github.com/MohammedHero7/J-Stars-Mod-Loader/releases/latest) (`J-Stars-ModLoader-v1.2.0.zip`)
 
@@ -35,6 +35,37 @@
 5. **In-Game Selection:**
    - **Add-on Characters:** Open **Character Select**, tab to page **`07 / 07`** (or **`08 / 08`+** with `L1 / R1`), move the cursor onto your custom fighter's tile right below `?`, and press **X**!
    - **Add-on Maps:** Open **Stage Select**, press **Left / Right** on `< Stage Select >` to cycle past the vanilla stages directly to your custom map (e.g. `< Crimson Namek >`), and press **X**!
+
+---
+
+## PS3 Port (J-Stars Victory VS-EX: Fan Revival)
+The Mod Loader can also deploy to the PS3 port (`BLUS31519` US 1.00, built on your PC by the port's `run.cmd`).
+
+1. Build the port once: run `run.cmd` in the port folder (it asks for your disc folder that holds `PS3_GAME` and your decrypted `EBOOT.elf`; RPCS3's *Decrypt PS3 Binaries* makes one from `PS3_GAME\USRDIR\EBOOT.BIN`).
+2. In **Settings → Game Target**, click **PS3 — JSP Fan Revival port**. The port folder (the one with `jsp-launcher.exe`) is detected automatically or picked with **Browse…**.
+3. Enable your mods and click **Deploy & Launch PS3 Port**.
+
+How it works: the port has its own mod framework. Deploy writes each loadable mod to `<port>\mods\<id>\` (`files\…` + a `mod.json` with the SHA-256 of every file) and lists it in `<port>\mods.txt`; the port serves the replaced archive entries itself, so the disc files are never modified. **Restore Vanilla** removes only the folders and `mods.txt` lines the Mod Loader wrote (mods you added to the port by hand stay). **Verify Game & CPK Integrity** (Activity Log) shows the port's own `[mods]` report from its last start (`game\run\play_stderr.txt`).
+
+**Convert to PS3** (mod details panel, or `--convert-ps3 <mod folder>`): makes a PS3 copy (`<mod>-PS3`, marked `"platform": "ps3"`) of a PS4 mod; an Add-on stays an Add-on. Needs both game folders (the vanilla PS4 files say where the mod's data is). It converts:
+- **Textures**: re-laid-out from the PS4 tiling to the PS3 layout (DXT1/DXT5 byte-exact, BC5 normal maps → PS3 DXT5-style, uncompressed textures linear or RSX-swizzled as the PS3 record is); unchanged ones keep the PS3 disc's bytes, another size is resized to the PS3 one.
+- **Fighter models** (`_m`/`_i`): meshes, materials and bone lists, against the PS3 disc's model.
+- **Battle packs** (`battle_character`, nested effect packs): effect colors (Ki, dashes, auras) and the battle HUD images.
+- **Stages** (`map/battle_map`): changed meshes (attributes learnt from the vanilla meshes on both discs), hidden objects (collapsed in place), collision, start positions and stage parameters.
+
+PS3 copies are never deployed to the PS4 game.
+
+**Larger files on the PS3 port** (`runtime-patches/ps3-port/grown-archives.patch`, applied to the port's `port\` sources, then `run.cmd` rebuilds): the PS3 EBOOT checks every archive's size against a table (`0x0094FCB0`); the patch sets that row to the new size at start-up and puts a replacement that does not fit its slot after the archive's end. The Mod Loader detects a port built with it and then allows larger files (US disc only).
+
+PS3 limits (the port's rules, checked before deploying so a refused mod is skipped with the reason in the log):
+- Files must be **PS3-format** (big-endian `STPK` packs). PS4 mods (little-endian `KPTS`) cannot load on the PS3 port; sound banks (`.acb` / `.awb`) are the same on both.
+- Without the patch above, a replacement may be at most its original size rounded up to 2 KB (the port writes it in place).
+- **Add-on Characters** become new fighters on the select screen (ids 19, 20, 21, after their base fighter) with their own name, select card (cut from the mod's standing art, as on PS4) and model; their other files come from the base fighter. The port must be built with the patch above (it adds the select screen and name hooks).
+- **Add-on Maps** become new stages in Stage Select after the stock ones, with their own name and preview (two preview slots); the port serves the add-on's files for its base stage only while it is the chosen stage, so the stock stage stays untouched. The game gives a battle stage fixed memory (graphics 42 MiB, scene 5.72 MiB): Deploy warns when an add-on stage is larger.
+- Mods that change gameplay files turn the port's online play off for that session.
+- Use the **CPK Asset Browser** (it lists the PS3 disc's archives while the PS3 target is active) to extract PS3 assets as a starting point for PS3 mods.
+
+CLI: `JStarsModLoader.exe --target ps3 [port-folder]`, `--deploy`, `--restore`, `--launch`, `--ps3-log`, `--status`.
 
 ---
 
