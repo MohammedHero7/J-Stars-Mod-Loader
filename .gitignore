@@ -22,3 +22,6 @@ update-repo.txt
 
 # Generated merged UI packs (rebuilt on every Deploy)
 generated/
+deploy-state-ps3.json
+cac-staging/
+Jump-Force-Maps.zip

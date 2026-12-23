@@ -1,0 +1,2860 @@
+--- a/BUILD.ps1
++++ b/BUILD.ps1
+@@ -8,7 +8,7 @@
+     Copy-Item -LiteralPath (Join-Path $sourceRoot 'fetched\ffmpeg-94dde08.zip') -Destination (Join-Path $sourceRoot 'build\externals\ffmpeg-94dde08.zip') -Force
+     py -3 -c "from pathlib import Path; import sys; sys.path.insert(0,'project/runtime/windows_port'); from adapt import prepare; prepare(Path('upstream').resolve(),Path('adapters').resolve())"
+     if ($LASTEXITCODE -ne 0) { throw 'Adapter preparation failed.' }
+-    $pathFlags = '/clang:"-ffile-prefix-map=' + $prefix + '=JProject"'
++    $pathFlags = ''
+     cmake -S upstream -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang-cl -DCMAKE_C_COMPILER=clang-cl `
+         "-DCMAKE_PROJECT_shadPS4_INCLUDE=$prefix/project/runtime/windows_port/attach.cmake" `
+         "-DJSTARS_ADAPTER_DIR=$prefix/adapters" "-DJSTARS_OUTPUT_DIR=$prefix/bin" `
+--- a/project/runtime/windows_port/adapt.py
++++ b/project/runtime/windows_port/adapt.py
+@@ -52,7 +52,7 @@
+                 JStarsToguro::Prepare(base_virtual_addr,base_size);
+                 JStarsColorPaletteRender::Prepare(base_virtual_addr,base_size,&JStarsYusukeRecovery::RetainsAwakenedModel);
+                 JStarsColorPaletteUi::Prepare(base_virtual_addr,base_size);
+-                JStarsMadaraTree::Prepare(base_virtual_addr,base_size);
++                JStarsMadaraTree::Prepare(base_virtual_addr,base_size);
+                 JStarsLuckymanSquare::Prepare(base_virtual_addr,base_size);
+                 JStarsKnockback::Prepare(base_virtual_addr,base_size);
+                 if (JStarsMotionProbe::fast_r2_animations || JStarsRate::mode == 60)
+@@ -61,6 +61,7 @@
+                 JStarsCustomBgm::Prepare(base_virtual_addr,base_size);
+                 JStarsControlSettingsMenu::Prepare(base_virtual_addr,base_size);
+                 JStarsDestroyedStage::Prepare(base_virtual_addr,base_size);
++                JStarsCustomRoster::Prepare(base_virtual_addr,base_size,JStarsDestroyedStage::enabled,JStarsTraining::Live::enabled);
+                 JStarsVoltage::Prepare(base_virtual_addr,base_size);
+                 JStarsBurstTypes::Prepare(base_virtual_addr,base_size);
+                 JStarsStageFrameProfile::Prepare(base_virtual_addr,base_size);
+@@ -90,7 +91,9 @@
+             }'''),
+       'fs.cpp':('src/core/file_sys/fs.cpp', '''        if (auto mods = probe_overlay(host_folder, "-mods")) {
+             stack.push_back(std::move(mods));
+-        }''', '''        // Only explicitly admitted, immutable per-session overrides.
++        }''', '''        // Dynamic per-match custom character & map file overrides.
++        stack.push_back(std::make_shared<CustomRosterFsBackend>());
++        // Only explicitly admitted, immutable per-session overrides.
+         if (!JStarsMods::Overlay().empty()) {
+             auto mods = CreateBackend(JStarsMods::Overlay(), true);
+             JStarsMods::Require(bool(mods), "cannot mount override snapshot");
+@@ -103,6 +106,8 @@
+         headers=('frame_rate.hpp','training_runtime.hpp','knockback_timing.hpp','auto_lock_on.hpp','auto_lock_controls.hpp','auto_lock_camera.hpp','stage_visibility.hpp')
+         if name=='module.cpp':headers+=('menu_text_viewport.hpp','online_trace.hpp','online_team_lobby.hpp','replus_dash.hpp','replus_air_yaw.hpp','replus_tsuna_specials.hpp','replus_tsuna_stamina.hpp','replus_naruto_guard.hpp','radial_blur.hpp','local_dual_hud.hpp','replus_frieza_charge.hpp','replus_limit_burst.hpp','replus_effort_counter.hpp','replus_crumple.hpp','replus_kenshin_cancel.hpp','character_charge.hpp','madara_tree.hpp','replus_nube.hpp','tag_assist_runtime.hpp','yusuke_recovery.hpp','replus_luffy_landing.hpp','death_beam_repeat.hpp','stage_trace.hpp','destroyed_stage.hpp','opening_movie.hpp','rollback_worker_hooks.hpp','rollback_clock_hooks.hpp','rollback_health_hooks.hpp','rollback_health_timed_hooks.hpp')
+         if name=='module.cpp':headers+=('rollback_health_reconcile_hooks.hpp',)
++        if name=='fs.cpp':headers+=('custom_roster_fs.hpp',)
++        if name=='module.cpp':headers+=('custom_roster.hpp',)
+         if name=='module.cpp':headers+=('rollback_fighter_lifecycle_hooks.hpp',)
+         if name=='module.cpp':headers+=('rollback_battle_scope_trace.hpp',)
+         if name=='module.cpp':headers+=('voice_stream_pool.hpp','custom_bgm.hpp','gallery_replay_native.hpp')
+--- /dev/null
++++ b/project/runtime/windows_port/creator_screen.hpp
+@@ -0,0 +1,804 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// J-Stars Mod Loader: the in-game character creator (opened from the main menu).
++// Data: <game>/cac/creator.json, parts/*.cpt, icons/*.png, styles.bin (jstars_tools/cac_export.py). Saves <game>/cac/characters/*.json.
++#pragma once
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <cmath>
++#include <condition_variable>
++#include <cstring>
++#include <execution>
++#include <filesystem>
++#include <fstream>
++#include <map>
++#include <memory>
++#include <mutex>
++#include <numeric>
++#include <string>
++#include <thread>
++#include <vector>
++#include <windows.h>
++#include <timeapi.h>
++#pragma comment(lib, "winmm.lib")
++#include <nlohmann/json.hpp>
++#include "imgui.h"
++#include "imgui_internal.h"
++#include "imgui/imgui_layer.h"
++#include "imgui/imgui_texture.h"
++
++namespace JStarsCreator {
++namespace fs = std::filesystem;
++
++enum Pad : uint32_t { Up = 0x10, Right = 0x20, Down = 0x40, Left = 0x80, L2 = 0x100, R2 = 0x200, L1 = 0x400, R1 = 0x800, Triangle = 0x1000, Circle = 0x2000, Cross = 0x4000, Square = 0x8000, Touch = 0x100000, L3 = 0x2 };
++enum Cat { Style, Body, Face, Eyes, Hair, Outfits, Tops, Bottoms, Arms, Shoes, Energy, CatCount };
++inline constexpr const char* CatName[CatCount] = {"Play Style", "Body", "Face", "Eyes", "Hair", "Outfits", "Tops", "Bottoms", "Arms", "Shoes", "Energy"};
++inline constexpr const char* CatCode[CatCount] = {"", "", "FA", "", "HD", "OT", "TP", "BT", "AM", "FT", ""};
++using Rgb = std::array<float, 3>;
++
++struct Vert { float p[3]; int8_t n[4]; float t[2]; uint8_t b[4]; uint8_t w[4]; };
++static_assert(sizeof(Vert) == 32);
++struct Section { uint32_t kind{}; std::vector<Vert> v; std::vector<uint16_t> i; int tw{}, th{}; std::vector<uint32_t> px; };
++struct Part { std::vector<Section> s; std::vector<uint16_t> hide; };
++struct StyleInfo { int id{}; int frames{}; size_t offset{}; std::string name; bool ready{}; };
++struct Item { std::string code; int body{-1}; bool icon{}; std::array<std::array<float, 3>, 3> col{}; bool own_colors{}; bool set_only{}; bool whole{}; std::array<std::string, CatCount> set{}; };   // set: the pieces a full outfit puts on; set_only: listed nowhere else
++struct Look {
++    int body{0};
++    int style{0};
++    std::array<std::string, CatCount> code{};
++    std::array<std::array<Rgb, 3>, CatCount> col{};
++    Rgb skin{1.f, .93f, .88f};
++    Rgb energy{1.f, .70f, .17f};
++    bool operator==(const Look&) const = default;
++};
++
++inline const std::vector<Rgb>& Palette() {
++    static const std::vector<Rgb> p = [] {
++        constexpr uint32_t hex[48] = {
++            0x141417, 0x2E3038, 0x45474F, 0x6B6E78, 0x9EA3AD, 0xC9CCD3, 0xF2F2ED, 0x4A2F22, 0x59331F, 0x8A5A32, 0xC98A3D, 0xD9CCA8, 0xF3E2B8, 0x6E5B47, 0x7D7A4A, 0x4C5A2E,
++            0x5A0E14, 0xA81F26, 0xE23B35, 0xFF6F61, 0xE65C21, 0xF28C28, 0xF5BD29, 0xFFE55C, 0xA8D63A, 0x5BC24A, 0x3D8040, 0x1F5231, 0x1B8C7A, 0x2ED3B7, 0x8FE8D8, 0x1A6E87,
++            0x35B7E6, 0x9ED8F5, 0x407ADB, 0x2450B8, 0x213375, 0x141B45, 0x4B3A9E, 0x73458F, 0x9C5BD1, 0xC9A6EC, 0x7A1F55, 0xC2317A, 0xE06B9E, 0xFF9EC4, 0xF7C7B6, 0xB08D2E};
++        std::vector<Rgb> v;
++        for (uint32_t c : hex) v.push_back({((c >> 16) & 255) / 255.f, ((c >> 8) & 255) / 255.f, (c & 255) / 255.f});
++        return v;
++    }();
++    return p;
++}
++inline const std::vector<Rgb>& SkinTones() {
++    static const std::vector<Rgb> p{{1.f, .97f, .94f}, {1.f, .93f, .88f}, {1.f, .88f, .80f}, {.94f, .78f, .67f}, {.82f, .65f, .53f}, {.66f, .49f, .39f}, {.50f, .36f, .29f}, {.36f, .26f, .22f}};
++    return p;
++}
++inline const std::vector<Rgb>& EnergyColors() {
++    static const std::vector<Rgb> p{{1.f, .70f, .17f}, {1.f, .29f, .24f}, {1.f, .43f, .71f}, {.60f, .42f, 1.f}, {.25f, .61f, 1.f}, {.21f, .88f, .75f}, {.36f, .90f, .33f}, {.95f, .97f, 1.f}};
++    return p;
++}
++
++inline bool available{};
++inline fs::path root;
++inline std::vector<std::string> bones;
++inline std::vector<StyleInfo> styles;
++inline std::vector<float> poses;                                    // frames x bones x 12 per style
++inline std::array<std::vector<Item>, CatCount> items;
++inline std::atomic<bool> open{false};
++inline std::atomic<int> scene{0};                                   // 1 while the main menu is the last menu the game loaded
++inline std::atomic<int64_t> scene_ms{0};
++inline std::atomic<uint32_t> held{0}, pressed{0};
++inline void (*fighter_built)(){};                                   // tells the roster to re-read its list
++enum Build { Idle, Building, Ready, Failed };
++inline std::atomic<int> build_state{Idle}, build_slot{0};
++inline std::atomic<int64_t> build_ms{0};
++inline std::mutex build_gate;                                       // one fighter at a time
++
++inline int64_t Now() { return static_cast<int64_t>(GetTickCount64()); }
++
++// The game looks every menu up by file name: the main menu is open from its own pack until another screen's pack.
++inline void ObserveFile(const char* path) {
++    if (!available || !path) return;
++    const std::string_view p{path};
++    if (p.find("progress_scene_") == p.npos) return;
++    const bool menu = p.find("progress_scene_mainmenu") != p.npos;
++    if (menu != (scene.load() == 1)) { scene.store(menu ? 1 : 2); scene_ms.store(Now()); if (!menu) open.store(false); }
++}
++inline bool OnMainMenu() { return available && scene.load() == 1 && Now() - scene_ms.load() > 700; }
++
++// Returns the buttons the game may see.
++inline uint32_t RoutePad(int player, uint32_t buttons) {
++    if (!available || player != 0) return open.load() ? 0u : buttons;
++    static uint32_t last = 0;
++    static bool release = false;                                    // swallow the closing press until it is let go
++    const uint32_t down = buttons & ~last;
++    last = buttons;
++    if (open.load()) { held.store(buttons); pressed.fetch_or(down); release = true; return 0; }
++    if (release) { if (buttons) return 0; release = false; }
++    if (OnMainMenu() && (down & (Touch | L3))) { pressed.store(0); open.store(true); return 0; }
++    return buttons;
++}
++
++inline bool Load(const fs::path& game_folder) {
++    root = game_folder / "cac";
++    std::ifstream f(root / "creator.json", std::ios::binary);
++    if (!f) return false;
++    try {
++        const auto j = nlohmann::json::parse(f);
++        bones = j.at("bones").get<std::vector<std::string>>();
++        for (const auto& s : j.at("styles")) styles.push_back({s.at("id"), s.at("frames"), s.at("offset").get<size_t>() / 4, s.value("name", "Style " + std::to_string(s.at("id").get<int>())), s.value("ready", 0) != 0});
++        for (const auto& [code, v] : j.at("items").items())
++            for (int c = 0; c < CatCount; ++c)
++                if (CatCode[c][0] && code.compare(0, 2, CatCode[c]) == 0) {
++                    Item it{code, v.value("body", -1), v.value("icon", 0) != 0};
++                    if (v.contains("colors")) { it.col = v.at("colors").get<std::array<std::array<float, 3>, 3>>(); it.own_colors = true; }
++                    it.set_only = v.value("set_only", 0) != 0;
++                    it.whole = v.value("whole", 0) != 0;
++                    if (v.contains("set")) for (const auto& piece : v.at("set")) { const auto q = piece.get<std::string>(); for (int k = Hair; k <= Shoes; ++k) if (q.compare(0, 2, CatCode[k]) == 0) it.set[k] = q; }
++                    items[c].push_back(std::move(it));
++                }
++        for (auto& v : items) std::sort(v.begin(), v.end(), [](const Item& a, const Item& b) { return a.code < b.code; });
++        std::ifstream b(root / "styles.bin", std::ios::binary | std::ios::ate);
++        poses.resize(static_cast<size_t>(b.tellg()) / 4);
++        b.seekg(0);
++        b.read(reinterpret_cast<char*>(poses.data()), static_cast<std::streamsize>(poses.size() * 4));
++        available = !styles.empty() && !poses.empty() && !items[Hair].empty();
++    } catch (const std::exception& e) {
++        std::printf("JSTARS_CREATOR data error: %s\n", e.what());
++        available = false;
++    }
++    std::printf("JSTARS_CREATOR %s: %zu styles, %zu hair, %zu tops\n", available ? "ready" : "off", styles.size(), items[Hair].size(), items[Tops].size());
++    std::fflush(stdout);
++    return available;
++}
++
++inline std::shared_ptr<Part> ReadPart(const std::string& code) {
++    static std::map<std::string, std::shared_ptr<Part>> cache;       // render thread only
++    if (const auto it = cache.find(code); it != cache.end()) return it->second;
++    auto part = std::make_shared<Part>();
++    std::ifstream f(root / "parts" / (code + ".cpt"), std::ios::binary);
++    auto u32 = [&] { uint32_t v = 0; f.read(reinterpret_cast<char*>(&v), 4); return v; };
++    if (f && u32() == 0x31545043u) {
++        const uint32_t n = std::min(u32(), 16u);
++        for (uint32_t k = 0; k < n && f; ++k) {
++            Section s;
++            s.kind = u32();
++            const uint32_t nv = u32(), nt = u32();
++            s.tw = static_cast<int>(u32());
++            s.th = static_cast<int>(u32());
++            if (nv > 65535 || nt > 400000 || s.tw < 1 || s.tw > 2048 || s.th < 1 || s.th > 2048) break;
++            s.v.resize(nv);
++            f.read(reinterpret_cast<char*>(s.v.data()), nv * 32ll);
++            std::vector<uint16_t> idx((nt * 3ull + 1) & ~1ull);
++            f.read(reinterpret_cast<char*>(idx.data()), static_cast<std::streamsize>(idx.size() * 2));
++            idx.resize(nt * 3ull);
++            if (std::any_of(idx.begin(), idx.end(), [&](uint16_t x) { return x >= nv; })) break;
++            s.i = std::move(idx);
++            s.px.resize(static_cast<size_t>(s.tw) * s.th);
++            f.read(reinterpret_cast<char*>(s.px.data()), static_cast<std::streamsize>(s.px.size() * 4));
++            part->s.push_back(std::move(s));
++        }
++        part->hide.resize(std::min(u32(), 65535u));
++        f.read(reinterpret_cast<char*>(part->hide.data()), static_cast<std::streamsize>(part->hide.size() * 2));
++    }
++    if (cache.size() > 48) cache.clear();
++    cache[code] = part;
++    return part;
++}
++
++// The live character: skinned and drawn on worker threads into an RGBA image the menu shows.
++class Stage {
++public:
++    static constexpr int W = 768, H = 1008, GW = W / 6, GH = H / 6;
++    ~Stage() { Stop(); }
++    void Start() { if (!run_.exchange(true)) thread_ = std::thread([this] { Loop(); }); }
++    void Stop() { run_.store(false); if (thread_.joinable()) thread_.join(); }
++    void Set(const Look& l, float yaw, float zoom) { std::lock_guard g(gate_); look_ = l; yaw_ = yaw; zoom_ = zoom; }
++    bool Take(std::vector<uint32_t>& out) { std::lock_guard g(gate_); if (!fresh_) return false; out.swap(done_); fresh_ = false; return true; }
++
++private:
++    struct Draw { const Section* s; const std::vector<uint32_t>* px; std::vector<float> sx, sy, sz, nx, ny, nz; bool two; std::vector<uint8_t> hide; };
++    std::thread thread_;
++    std::atomic<bool> run_{false};
++    std::mutex gate_;
++    Look look_;
++    float yaw_{-.35f}, zoom_{0};
++    std::vector<uint32_t> done_;
++    bool fresh_{};
++    std::map<std::string, std::vector<uint32_t>> tint_;
++    std::vector<float> z_;
++
++    static uint32_t Mul(uint32_t c, const Rgb& k) {
++        auto f = [&](int s, float m) { return static_cast<uint32_t>(std::clamp(((c >> s) & 255) * m, 0.f, 255.f)) << s; };
++        return f(0, k[0]) | f(8, k[1]) | f(16, k[2]) | 0xff000000u;
++    }
++    const std::vector<uint32_t>& Tinted(const std::string& code, size_t n, const Section& s, const Look& l, int cat) {
++        std::string key = code + '.' + std::to_string(n);
++        auto add = [&](const Rgb& c) { for (float x : c) key += ',' + std::to_string(static_cast<int>(x * 255)); };
++        if (s.kind <= 1) add(l.skin); else for (const auto& c : l.col[cat]) add(c);
++        if (const auto it = tint_.find(key); it != tint_.end()) return it->second;
++        std::vector<uint32_t> o(s.px.size());
++        if (s.kind <= 1) {
++            for (size_t k = 0; k < o.size(); ++k) o[k] = Mul(s.px[k], l.skin);
++        } else if (s.kind == 3) {
++            double sum = 0;
++            auto lum = [](uint32_t c) { return ((c & 255) + ((c >> 8) & 255) + ((c >> 16) & 255)) / 765.f; };
++            for (uint32_t c : s.px) sum += lum(c);
++            const float m = std::max(.05f, static_cast<float>(sum / s.px.size()));
++            for (size_t k = 0; k < o.size(); ++k) { const float v = 255.f * lum(s.px[k]) / m; const auto& c = l.col[Hair][0]; o[k] = Mul(0xffffffu, {v * c[0] / 255.f, v * c[1] / 255.f, v * c[2] / 255.f}); }
++        } else if (s.kind == 2) {
++            for (int y = 0; y < s.th; ++y) for (int x = 0; x < s.tw; ++x) {
++                const size_t k = static_cast<size_t>(y) * s.tw + x;
++                const float r = std::hypot((x + .5f) / s.tw - .5f, (y + .5f) / s.th - .5f);
++                const float w = std::clamp((.23f - r) / .02f, 0.f, 1.f);
++                const auto& c = l.col[Eyes][0];
++                o[k] = Mul(s.px[k], {1 - w + w * c[0] * 1.5f, 1 - w + w * c[1] * 1.5f, 1 - w + w * c[2] * 1.5f});
++            }
++        } else {
++            for (size_t k = 0; k < o.size(); ++k) { const uint32_t zone = s.px[k] >> 24; o[k] = zone ? Mul(s.px[k], l.col[cat][zone / 85 - 1]) : s.px[k] | 0xff000000u; }
++        }
++        return tint_[key] = std::move(o);
++    }
++    void Loop() {
++        timeBeginPeriod(1);
++        std::vector<int> bands(16);
++        std::iota(bands.begin(), bands.end(), 0);
++        while (run_.load()) {
++            const auto t0 = std::chrono::steady_clock::now();
++            Look l;
++            float yaw, zoom;
++            { std::lock_guard g(gate_); l = look_; yaw = yaw_; zoom = zoom_; }
++            std::vector<uint32_t> img(static_cast<size_t>(W) * H, 0);
++            Render(l, yaw, zoom, img, bands);
++            { std::lock_guard g(gate_); done_.swap(img); fresh_ = true; }
++            std::this_thread::sleep_until(t0 + std::chrono::milliseconds(32));
++        }
++        timeEndPeriod(1);
++    }
++    void Render(const Look& l, float yaw, float zoom, std::vector<uint32_t>& img, const std::vector<int>& bands) {
++        const auto& st = styles[std::clamp(l.style, 0, static_cast<int>(styles.size()) - 1)];
++        const size_t frame = static_cast<size_t>(Now() / 33) % std::max(1, st.frames);
++        const float* M = poses.data() + st.offset + frame * bones.size() * 12;
++        if (st.offset + static_cast<size_t>(st.frames) * bones.size() * 12 > poses.size()) return;
++        if (tint_.size() > 40) tint_.clear();                        // only here: the pictures below keep pointers into it
++        const std::string b = std::to_string(l.body);
++        std::vector<std::pair<std::string, int>> use{{"BD" + b + "000", Body}, {l.code[Face], Face}, {"EY" + b + "000", Eyes}};
++        for (int c : {Hair, Tops, Bottoms, Arms, Shoes}) if (!l.code[c].empty()) use.emplace_back(l.code[c], c);
++        std::vector<std::shared_ptr<Part>> keep;
++        std::vector<Draw> draws;
++        std::vector<uint8_t> hide(65536, 0);
++        for (auto& [code, cat] : use) { keep.push_back(ReadPart(code)); for (uint16_t h : keep.back()->hide) hide[h] = 1; }
++        const float cy = std::cos(yaw), sy = std::sin(yaw), k = H / (2.02f - 1.35f * zoom), base = H * .955f + zoom * H * 1.42f;
++        for (size_t u = 0; u < use.size(); ++u)
++            for (size_t n = 0; n < keep[u]->s.size(); ++n) {
++                const Section& s = keep[u]->s[n];
++                draws.push_back({&s, &Tinted(use[u].first, n, s, l, use[u].second), {}, {}, {}, {}, {}, {}, s.kind == 3, {}});
++                auto& d = draws.back();
++                if (s.kind == 0) d.hide = hide;
++            }
++        std::for_each(std::execution::par, draws.begin(), draws.end(), [&](Draw& d) {
++            const size_t nv = d.s->v.size();
++            for (auto* a : {&d.sx, &d.sy, &d.sz, &d.nx, &d.ny, &d.nz}) a->resize(nv);
++            for (size_t i = 0; i < nv; ++i) {
++                const Vert& v = d.s->v[i];
++                float p[3]{}, q[3]{};
++                const float all = static_cast<float>(std::max(1, v.w[0] + v.w[1] + v.w[2] + v.w[3]));   // rounded weights: share out exactly 1
++                for (int j = 0; j < 4; ++j) {
++                    if (!v.w[j] || v.b[j] >= bones.size()) continue;
++                    const float w = v.w[j] / all;
++                    const float* m = M + v.b[j] * 12;
++                    for (int r = 0; r < 3; ++r) {
++                        p[r] += w * (m[r * 4] * v.p[0] + m[r * 4 + 1] * v.p[1] + m[r * 4 + 2] * v.p[2] + m[r * 4 + 3]);
++                        q[r] += w * (m[r * 4] * v.n[0] + m[r * 4 + 1] * v.n[1] + m[r * 4 + 2] * v.n[2]);
++                    }
++                }
++                const float L = 1.f / std::max(1e-6f, std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2]));
++                d.sx[i] = W * .5f + (p[0] * cy + p[2] * sy) * k;
++                d.sy[i] = base - p[1] * k;
++                d.sz[i] = -p[0] * sy + p[2] * cy;
++                d.nx[i] = (q[0] * cy + q[2] * sy) * L;
++                d.ny[i] = q[1] * L;
++                d.nz[i] = (-q[0] * sy + q[2] * cy) * L;
++            }
++        });
++        z_.assign(static_cast<size_t>(W) * H, -1e9f);
++        const int nb = static_cast<int>(bands.size());
++        std::for_each(std::execution::par, bands.begin(), bands.end(), [&](int band) { const int n2 = nb * 3; for (int part = band; part < n2; part += nb) Raster(draws, img, H * part / n2, H * (part + 1) / n2); });
++        Glow(l.energy, img, bands);
++    }
++    void Raster(const std::vector<Draw>& draws, std::vector<uint32_t>& img, int y0, int y1) {
++        constexpr float lx = -.451f, ly = .551f, lz = .702f;
++        for (const Draw& d : draws) {
++            const auto& I = d.s->i;
++            const auto& tex = *d.px;
++            const int tw = d.s->tw, th = d.s->th;
++            for (size_t t = 0; t + 2 < I.size(); t += 3) {
++                const int a = I[t], b = I[t + 1], c = I[t + 2];
++                if (!d.hide.empty() && d.hide[a] && d.hide[b] && d.hide[c]) continue;
++                const float ax = d.sx[a], ay = d.sy[a], bx = d.sx[b], by = d.sy[b], cx = d.sx[c], cyy = d.sy[c];
++                const float lo = std::min({ay, by, cyy}), hi = std::max({ay, by, cyy});
++                if (hi < y0 || lo >= y1) continue;
++                const float e = (by - cyy) * (ax - cx) + (cx - bx) * (ay - cyy);
++                if (std::abs(e) < 1e-7f || (e > 0 && !d.two)) continue;
++                const int x0 = std::max(0, static_cast<int>(std::min({ax, bx, cx}))), x1 = std::min(W - 1, static_cast<int>(std::max({ax, bx, cx})) + 1);
++                const int ya = std::max(y0, static_cast<int>(lo)), yb = std::min(y1 - 1, static_cast<int>(hi) + 1);
++                const float inv = 1.f / e;
++                for (int y = ya; y <= yb; ++y)
++                    for (int x = x0; x <= x1; ++x) {
++                        const float u = ((by - cyy) * (x - cx) + (cx - bx) * (y - cyy)) * inv, v = ((cyy - ay) * (x - cx) + (ax - cx) * (y - cyy)) * inv, w = 1 - u - v;
++                        if (u < -1e-4f || v < -1e-4f || w < -1e-4f) continue;
++                        const float z = u * d.sz[a] + v * d.sz[b] + w * d.sz[c];
++                        const size_t o = static_cast<size_t>(y) * W + x;
++                        if (z <= z_[o]) continue;
++                        z_[o] = z;
++                        float tu = u * d.s->v[a].t[0] + v * d.s->v[b].t[0] + w * d.s->v[c].t[0], tv = u * d.s->v[a].t[1] + v * d.s->v[b].t[1] + w * d.s->v[c].t[1];
++                        tu -= std::floor(tu);
++                        tv -= std::floor(tv);
++                        const uint32_t px = tex[static_cast<size_t>(std::min(th - 1, static_cast<int>(tv * th))) * tw + std::min(tw - 1, static_cast<int>(tu * tw))];
++                        float nx = u * d.nx[a] + v * d.nx[b] + w * d.nx[c], ny = u * d.ny[a] + v * d.ny[b] + w * d.ny[c], nz = u * d.nz[a] + v * d.nz[b] + w * d.nz[c];
++                        if (d.two && nz < 0) { nx = -nx; ny = -ny; nz = -nz; }
++                        const float L = std::max(0.f, nx * lx + ny * ly + nz * lz), toon = .5f * L + .5f * std::clamp((L - .28f) / .12f, 0.f, 1.f), s = .50f + .72f * toon;
++                        const float r1 = 1 - std::clamp(nz, 0.f, 1.f), rim = r1 * r1 * r1 * 60.f;
++                        auto ch = [&](int sh, float add) { return static_cast<uint32_t>(std::min(255.f, ((px >> sh) & 255) * s + rim * add)) << sh; };
++                        img[o] = ch(0, .5f) | ch(8, .8f) | ch(16, 1.1f) | 0xff000000u;
++                    }
++            }
++        }
++    }
++    void Glow(const Rgb& c, std::vector<uint32_t>& img, const std::vector<int>& bands) {
++        std::vector<float> a(static_cast<size_t>(GW) * GH, 0.f), t(a.size());
++        for (int y = 0; y < GH; ++y) for (int x = 0; x < GW; ++x) a[static_cast<size_t>(y) * GW + x] = img[static_cast<size_t>(y * 6 + 3) * W + x * 6 + 3] ? 1.f : 0.f;
++        for (int pass = 0; pass < 3; ++pass) {
++            constexpr int R = 4;
++            for (int y = 0; y < GH; ++y) for (int x = 0; x < GW; ++x) { float s = 0; for (int k = -R; k <= R; ++k) s += a[static_cast<size_t>(y) * GW + std::clamp(x + k, 0, GW - 1)]; t[static_cast<size_t>(y) * GW + x] = s / (2 * R + 1); }
++            for (int y = 0; y < GH; ++y) for (int x = 0; x < GW; ++x) { float s = 0; for (int k = -R; k <= R; ++k) s += t[static_cast<size_t>(std::clamp(y + k, 0, GH - 1)) * GW + x]; a[static_cast<size_t>(y) * GW + x] = s / (2 * R + 1); }
++        }
++        const uint32_t rgb = Mul(0xffffffu, c) & 0xffffffu;
++        const int nb = static_cast<int>(bands.size());
++        std::for_each(std::execution::par, bands.begin(), bands.end(), [&](int band) {
++        for (int y = H * band / nb; y < H * (band + 1) / nb; ++y) for (int x = 0; x < W; ++x) {
++            uint32_t& o = img[static_cast<size_t>(y) * W + x];
++            if (o) continue;
++            const float fx = std::clamp((x - 3) / 6.f, 0.f, GW - 1.001f), fy = std::clamp((y - 3) / 6.f, 0.f, GH - 1.001f);
++            const int ix = static_cast<int>(fx), iy = static_cast<int>(fy);
++            const float ux = fx - ix, uy = fy - iy;
++            const float* p = a.data() + static_cast<size_t>(iy) * GW + ix;
++            const float v = (p[0] * (1 - ux) + p[1] * ux) * (1 - uy) + (p[GW] * (1 - ux) + p[GW + 1] * ux) * uy;
++            o = rgb | static_cast<uint32_t>(std::min(1.f, v * 1.9f) * 225.f) << 24;
++        }
++        });
++    }
++};
++
++class CreatorScreen final : public ImGui::Layer {
++    friend struct CreatorTest;
++    Stage stage_;
++    Look look_;
++    std::array<std::string, CatCount> before_{};                     // worn before a full outfit
++    bool started_{}, colors_{}, confirm_{};
++    int cat_{Hair}, cursor_{}, zone_{}, swatch_{}, slot_{1};
++    float yaw_{-.35f}, zoom_{};
++    uint32_t last_held_{};
++    int64_t repeat_{}, note_ms_{};
++    std::string note_;
++    ImFont* font_{};
++    ImTextureData tex_;
++    bool tex_ready_{};
++    std::vector<uint32_t> px_;
++    std::map<std::string, ImGui::RefCountedTexture> icons_;
++    ImVec2 o_{};
++    float k_{1};
++
++    ImVec2 P(float x, float y) const { return {o_.x + x * k_, o_.y + y * k_}; }
++    static ImU32 C(const Rgb& c, int a = 255) { return IM_COL32(static_cast<int>(c[0] * 255), static_cast<int>(c[1] * 255), static_cast<int>(c[2] * 255), a); }
++    void Text(ImDrawList& d, float x, float y, float size, ImU32 c, const std::string& s, int align = 0) {
++        const float w = font_->CalcTextSizeA(size * k_, FLT_MAX, 0, s.c_str()).x / k_;
++        d.AddText(font_, size * k_, P(x - (align == 1 ? w * .5f : align == 2 ? w : 0), y), c, s.c_str());
++    }
++    std::vector<const Item*> List() const {
++        std::vector<const Item*> r;
++        for (const auto& i : items[cat_]) if ((i.body < 0 || i.body == look_.body) && !i.set_only) r.push_back(&i);
++        return r;
++    }
++    const Item* Worn(int c) const { for (const auto& i : items[c]) if (i.code == look_.code[c]) return &i; return nullptr; }
++    void OwnColors(int c) { if (const Item* i = Worn(c); i && i->own_colors) look_.col[c] = i->col; }
++    std::vector<Rgb> Swatches() const {
++        if (cat_ == Body) return SkinTones();
++        if (cat_ == Energy) return EnergyColors();
++        std::vector<Rgb> r = Palette();
++        if (Zones() > 1) if (const Item* i = Worn(cat_); i && i->own_colors) r.insert(r.begin(), i->col[zone_]);   // first: the original colour
++        return r;
++    }
++    bool HasColors() const { return cat_ != Style && cat_ != Face && cat_ != Outfits; }
++    int Zones() const { return cat_ >= Tops && cat_ <= Shoes ? 3 : 1; }
++    void PickDefault(int c) { if (c == Arms) { look_.code[c].clear(); return; } for (const auto& i : items[c]) if ((i.body < 0 || i.body == look_.body) && !i.set_only && !i.whole) { look_.code[c] = i.code; return; } look_.code[c].clear(); }
++    void SetBody(int b) {
++        look_.body = b;
++        for (int c : {Face, Tops, Bottoms, Arms, Shoes}) {
++            if (look_.code[c].empty()) continue;
++            std::string want = look_.code[c];
++            want[2] = static_cast<char>('0' + b);
++            const bool has = std::any_of(items[c].begin(), items[c].end(), [&](const Item& i) { return i.code == want; });
++            if (has) look_.code[c] = want; else PickDefault(c);
++            OwnColors(c);
++        }
++    }
++    void Begin() {
++        started_ = true;
++        for (int c : {Face, Hair, Tops, Bottoms, Shoes}) PickDefault(c);
++        for (auto& c : look_.col) c = {Rgb{.13f, .20f, .46f}, Rgb{.95f, .95f, .93f}, Rgb{.66f, .12f, .15f}};
++        for (int c : {Tops, Bottoms, Arms, Shoes}) OwnColors(c);
++        look_.col[Hair][0] = {.10f, .43f, .53f};
++        look_.col[Eyes][0] = {.85f, .55f, .15f};
++        for (size_t s = 0; s < styles.size(); ++s) if (styles[s].id == 10) look_.style = static_cast<int>(s);
++        std::error_code ec;                                          // carry on from the fighter saved last
++        int latest = 0;
++        fs::file_time_type when{};
++        for (int n = 1; n <= 20; ++n) {
++            const auto t = fs::last_write_time(SlotPath(n), ec);
++            if (!ec && (!latest || t > when)) { latest = n; when = t; }
++        }
++        if (latest && LoadSlot(latest)) { slot_ = latest; Say("Loaded Custom " + std::string(latest < 10 ? "0" : "") + std::to_string(latest)); }
++        Enter(Hair);
++    }
++    static fs::path SlotPath(int n) { char file[24]; std::snprintf(file, sizeof file, "slot-%02d.json", n); return root / "characters" / file; }
++    bool LoadSlot(int n) {
++        std::ifstream f(SlotPath(n), std::ios::binary);
++        if (!f) return false;
++        try {
++            const auto j = nlohmann::json::parse(f);
++            Look l = look_;
++            l.body = std::clamp(j.value("body", 0), 0, 1);
++            const int id = j.value("style", 10);
++            for (size_t s = 0; s < styles.size(); ++s) if (styles[s].id == id) l.style = static_cast<int>(s);
++            const std::pair<int, const char*> parts[] = {{Face, "face"}, {Hair, "hair"}, {Tops, "tops"}, {Bottoms, "bottoms"}, {Shoes, "foot"}, {Arms, "arm"}};
++            for (const auto& [c, key] : parts) {
++                const std::string code = j.value(key, std::string{});
++                const bool known = std::any_of(items[c].begin(), items[c].end(), [&](const Item& i) { return i.code == code; });
++                if (known || c == Arms) l.code[c] = known ? code : "";
++            }
++            l.skin = j.value("skin", l.skin);
++            l.energy = j.value("energy", l.energy);
++            l.col[Hair][0] = j.value("hair_color", l.col[Hair][0]);
++            l.col[Eyes][0] = j.value("eye_color", l.col[Eyes][0]);
++            const std::pair<int, const char*> zones[] = {{Tops, "tops_colors"}, {Bottoms, "bottoms_colors"}, {Shoes, "foot_colors"}, {Arms, "arm_colors"}};
++            for (const auto& [c, key] : zones) l.col[c] = j.value(key, l.col[c]);
++            look_ = l;
++            return true;
++        } catch (const std::exception& e) {
++            std::printf("JSTARS_CREATOR slot %d unreadable: %s\n", n, e.what());
++            return false;
++        }
++    }
++    void Enter(int c) {
++        cat_ = (c + CatCount) % CatCount;
++        cursor_ = 0;
++        colors_ = cat_ == Eyes || cat_ == Energy;
++        zone_ = swatch_ = 0;
++        zoom_ = cat_ == Face || cat_ == Eyes ? 1.f : 0.f;           // close up where the change is small
++        if (cat_ == Style) cursor_ = look_.style;
++        else if (cat_ == Body) cursor_ = look_.body;
++        else { const auto l = List(); for (size_t i = 0; i < l.size(); ++i) if (cat_ == Outfits ? WearsSet(*l[i]) : l[i]->code == look_.code[cat_]) cursor_ = static_cast<int>(i); }
++    }
++    bool WearsSet(const Item& i) const {
++        for (int c = Tops; c <= Shoes; ++c) if (!i.set[c].empty() && i.set[c] != look_.code[c]) return false;
++        return !i.set[Tops].empty();
++    }
++    // A whole costume is worn all together; what was worn before comes back when one of its pieces is exchanged.
++    bool Costume() const { for (int c = Tops; c <= Shoes; ++c) if (const Item* i = Worn(c); i && (i->set_only || i->whole)) return true; return false; }
++    void PutOn(const Item& outfit) {
++        if (!Costume()) before_ = look_.code;
++        else if (const Item* top = Worn(Tops); top && !top->set[Hair].empty() && look_.code[Hair] == top->set[Hair] && !before_[Hair].empty()) look_.code[Hair] = before_[Hair];
++        for (int c = Hair; c <= Shoes; ++c) {
++            if (c == Outfits) continue;
++            if (!outfit.set[c].empty()) { look_.code[c] = outfit.set[c]; if (c != Hair) OwnColors(c); }
++            else if (c == Arms) look_.code[c].clear();
++        }
++    }
++    void LeaveCostume(int keep) {
++        const Item* top = Worn(Tops);
++        if (!top || !top->whole) return;
++        const auto set = top->set;
++        for (int c = Hair; c <= Shoes; ++c) {
++            if (c == keep || set[c].empty() || look_.code[c] != set[c]) continue;
++            look_.code[c] = before_[c];
++            const Item* old = Worn(c);
++            if (!old || (old->body >= 0 && old->body != look_.body) || old->set_only || old->whole) PickDefault(c);
++            if (c != Hair) OwnColors(c);
++        }
++        Say("That was a full outfit, so your earlier clothes are back");
++    }
++    int Count() const { return cat_ == Style ? static_cast<int>(styles.size()) : cat_ == Body ? 2 : cat_ == Eyes || cat_ == Energy ? 0 : static_cast<int>(List().size()); }
++    void Wear() {
++        if (cat_ == Style) look_.style = cursor_;
++        else if (cat_ == Body) SetBody(cursor_);
++        else if (const auto l = List(); cursor_ < static_cast<int>(l.size())) {
++            const Item& i = *l[cursor_];
++            if (cat_ == Outfits || i.whole) { PutOn(i); return; }
++            if (const Item* top = Worn(Tops); cat_ >= Tops && cat_ <= Shoes && top && top->whole && (cat_ == Tops || !top->set[cat_].empty())) LeaveCostume(cat_);
++            look_.code[cat_] = cat_ == Arms && look_.code[cat_] == i.code ? "" : i.code;
++            if (cat_ >= Tops && cat_ <= Shoes) OwnColors(cat_);
++        }
++    }
++    void SetColor() {
++        const Rgb c = Swatches()[swatch_];
++        if (cat_ == Body) look_.skin = c; else if (cat_ == Energy) look_.energy = c; else look_.col[cat_][zone_] = c;
++    }
++    void Say(std::string s) { note_ = std::move(s); note_ms_ = Now(); }
++    void Save() {
++        std::error_code ec;
++        fs::create_directories(root / "characters", ec);
++        char name[24];
++        std::snprintf(name, sizeof name, "Custom %02d", slot_);
++        nlohmann::json j;
++        j["name"] = name;
++        j["slot"] = slot_;
++        j["body"] = look_.body;
++        j["style"] = styles[look_.style].id;
++        j["face"] = look_.code[Face];
++        j["eye"] = "EY0000";
++        j["eyebrow"] = "EB0000";                                     // same pair as baked into the preview faces
++        j["eyebrow_color"] = Rgb{.14f, .10f, .09f};
++        j["hair"] = look_.code[Hair];
++        j["tops"] = look_.code[Tops];
++        j["bottoms"] = look_.code[Bottoms];
++        j["foot"] = look_.code[Shoes];
++        if (!look_.code[Arms].empty()) j["arm"] = look_.code[Arms];
++        j["skin"] = look_.skin;
++        j["hair_color"] = look_.col[Hair][0];
++        j["eye_color"] = look_.col[Eyes][0];
++        j["tops_colors"] = look_.col[Tops];
++        j["bottoms_colors"] = look_.col[Bottoms];
++        j["foot_colors"] = look_.col[Shoes];
++        j["arm_colors"] = look_.col[Arms];
++        j["energy"] = look_.energy;
++        char file[24];
++        std::snprintf(file, sizeof file, "slot-%02d.json", slot_);
++        std::ofstream f(root / "characters" / file, std::ios::binary | std::ios::trunc);
++        f << j.dump(1);
++        f.close();
++        if (!f) { Say("Could not save the character"); return; }
++        const fs::path cmd = root / "build.cmd";                     // written by the Mod Loader: turns the saved recipe into an add-on fighter
++        if (!fs::exists(cmd, ec)) { Say("Saved. The fighter builder is not installed"); return; }
++        Say(std::string(name) + " saved");
++        std::thread([slot = slot_, cmd, folder = root] {
++            std::lock_guard one(build_gate);
++            build_slot.store(slot);
++            build_ms.store(Now());
++            build_state.store(Building);
++            std::wstring line = L"cmd.exe /c \"\"" + cmd.wstring() + L"\" " + std::to_wstring(slot) + L"\"";
++            STARTUPINFOW si{};
++            si.cb = sizeof si;
++            PROCESS_INFORMATION pi{};
++            DWORD code = 1;
++            if (CreateProcessW(nullptr, line.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, nullptr, folder.c_str(), &si, &pi)) {
++                WaitForSingleObject(pi.hProcess, INFINITE);
++                GetExitCodeProcess(pi.hProcess, &code);
++                CloseHandle(pi.hThread);
++                CloseHandle(pi.hProcess);
++            }
++            if (code == 0 && fighter_built) fighter_built();
++            std::printf("JSTARS_CREATOR built slot=%d exit=%lu\n", slot, code);
++            std::fflush(stdout);
++            build_ms.store(Now());
++            build_state.store(code == 0 ? Ready : Failed);
++        }).detach();
++    }
++    void Input() {
++        uint32_t p = pressed.exchange(0);
++        const uint32_t h = held.load();
++        const int64_t now = Now();
++        constexpr uint32_t dirs = Up | Down | Left | Right;
++        if ((h & dirs) != (last_held_ & dirs)) repeat_ = now + 350;
++        else if ((h & dirs) && now >= repeat_) { p |= h & dirs; repeat_ = now + 75; }
++        last_held_ = h;
++        if (h & L2) yaw_ -= .045f;
++        if (h & R2) yaw_ += .045f;
++        if (confirm_) {
++            if (p & Cross) { confirm_ = false; Save(); }
++            if (p & Circle) confirm_ = false;
++            if ((p & Square) && LoadSlot(slot_)) { confirm_ = false; Say("Loaded that character"); }
++            if (p & Left) slot_ = slot_ > 1 ? slot_ - 1 : 20;
++            if (p & Right) slot_ = slot_ < 20 ? slot_ + 1 : 1;
++            return;
++        }
++        if (p & (Touch | L3)) zoom_ = zoom_ > .5f ? 0.f : 1.f;
++        if (p & L1) Enter(cat_ - 1);
++        if (p & R1) Enter(cat_ + 1);
++        if (p & Triangle) { if (styles[look_.style].ready) confirm_ = true; else Say("This play style is preview only for now. Pick one marked Ready"); return; }
++        if ((p & Square) && HasColors() && Count()) { colors_ = !colors_; }
++        if (p & Circle) { if (colors_ && Count()) colors_ = false; else { open.store(false); return; } }
++        if (colors_) {
++            const int n = static_cast<int>(Swatches().size());
++            swatch_ = std::min(swatch_, n - 1);
++            if (p & Left) swatch_ = (swatch_ + n - 1) % n;
++            if (p & Right) swatch_ = (swatch_ + 1) % n;
++            if (p & Up) zone_ = (zone_ + Zones() - 1) % Zones();
++            if (p & Down) zone_ = (zone_ + 1) % Zones();
++            if (p & (dirs | Cross)) if ((p & Cross) || (p & (Left | Right))) SetColor();
++            return;
++        }
++        const int n = Count(), cols = cat_ == Style || cat_ == Body ? 2 : 4;
++        if (!n) return;
++        if (p & Left) cursor_ = (cursor_ + n - 1) % n;
++        if (p & Right) cursor_ = (cursor_ + 1) % n;
++        if ((p & Up) && cursor_ >= cols) cursor_ -= cols;
++        if ((p & Down) && cursor_ + cols < n) cursor_ += cols;
++        if (p & Cross) Wear();
++    }
++    void Button(ImDrawList& d, float& x, int shape, const char* label) {
++        const float cx = x + 18, cy = 1045;
++        const ImVec2 c = P(cx, cy);
++        const float r = 18 * k_, q = 7 * k_, w = 2.4f * k_;
++        if (shape < 4) d.AddCircleFilled(c, r, IM_COL32(35, 44, 73, 255), 28);
++        if (shape == 0) { d.AddLine({c.x - q, c.y - q}, {c.x + q, c.y + q}, IM_COL32_WHITE, w); d.AddLine({c.x - q, c.y + q}, {c.x + q, c.y - q}, IM_COL32_WHITE, w); }
++        if (shape == 1) d.AddCircle(c, q * 1.15f, IM_COL32_WHITE, 24, w);
++        if (shape == 2) d.AddRect({c.x - q, c.y - q}, {c.x + q, c.y + q}, IM_COL32_WHITE, 0, 0, w);
++        if (shape == 3) d.AddTriangle({c.x, c.y - q * 1.1f}, {c.x + q * 1.15f, c.y + q * .85f}, {c.x - q * 1.15f, c.y + q * .85f}, IM_COL32_WHITE, w);
++        float tx = x + 47;
++        if (shape >= 4) {
++            const char* two[2] = {shape == 4 ? "L1" : shape == 5 ? "L2" : "Touch", shape == 4 ? "R1" : shape == 5 ? "R2" : nullptr};
++            tx = x;
++            for (const char* s : two) { if (!s) continue; const float bw = s[2] ? 72.f : 42.f; d.AddRectFilled(P(tx, 1027), P(tx + bw, 1063), IM_COL32(35, 44, 73, 255), 18 * k_); Text(d, tx + bw / 2, 1034, 20, IM_COL32_WHITE, s, 1); tx += bw + 8; }
++            tx += 3;
++        }
++        Text(d, tx, 1032, 23, IM_COL32(238, 242, 255, 255), label);
++        x = tx + font_->CalcTextSizeA(23 * k_, FLT_MAX, 0, label).x / k_ + 36;
++    }
++
++    // Progress of the fighter being built, shown on the main menu and in the creator
++    void BuildNote(ImDrawList& d, float right, float y) {
++        const int state = build_state.load();
++        if (state == Idle || (state != Building && Now() - build_ms.load() > 20000)) return;
++        char who[16];
++        std::snprintf(who, sizeof who, "Custom %02d", build_slot.load());
++        const std::string text = std::string(who) + (state == Building ? ": building" + std::string(1 + Now() / 400 % 3, '.') : state == Ready ? " is ready. Pick it in Character Select" : " could not be built (see cac/build.log)");
++        const float w = std::max(330.f, font_->CalcTextSizeA(24 * k_, FLT_MAX, 0, text.c_str()).x / k_ + 44);
++        d.AddRectFilled(P(right - w, y), P(right, y + 52), IM_COL32(12, 16, 32, 235), 6 * k_);
++        d.AddRectFilled(P(right - w, y), P(right - w + 8, y + 52), state == Failed ? IM_COL32(226, 59, 53, 255) : state == Ready ? IM_COL32(91, 194, 74, 255) : C(look_.energy));
++        Text(d, right - w + 26, y + 13, 24, IM_COL32(238, 242, 255, 255), text);
++        if (state == Building) { const float t = std::min(.97f, (Now() - build_ms.load()) / 26000.f); d.AddRectFilled(P(right - w + 8, y + 48), P(right - w + 8 + (w - 8) * t, y + 52), C(look_.energy)); }
++    }
++
++public:
++    bool ShouldKeepDrawing() override { return open.load() || OnMainMenu(); }
++
++    void Draw() override {
++        if (!available) return;
++        const auto* vp = ImGui::GetMainViewport();
++        k_ = std::min(vp->Size.x / 1920.f, vp->Size.y / 1080.f);
++        o_ = {vp->Pos.x + (vp->Size.x - 1920 * k_) * .5f, vp->Pos.y + (vp->Size.y - 1080 * k_) * .5f};
++        if (!font_) {
++            std::error_code ec;
++            if (fs::exists("C:/Windows/Fonts/bahnschrift.ttf", ec)) font_ = ImGui::GetIO().Fonts->AddFontFromFileTTF("C:/Windows/Fonts/bahnschrift.ttf", 32.f);
++            if (!font_) font_ = ImGui::GetFont();
++        }
++        auto& d = *ImGui::GetForegroundDrawList();
++        if (!open.load()) {
++            if (started_) stage_.Stop();
++            if (!OnMainMenu()) return;
++            d.AddRectFilled(P(1500, 34), P(1880, 92), IM_COL32(12, 16, 32, 235), 6 * k_);
++            d.AddRectFilled(P(1500, 34), P(1508, 92), C(look_.energy));
++            d.AddRectFilled(P(1524, 45), P(1600, 81), IM_COL32(35, 44, 73, 255), 18 * k_);
++            Text(d, 1562, 52, 20, IM_COL32_WHITE, "Touch", 1);
++            Text(d, 1616, 49, 25, IM_COL32(238, 242, 255, 255), "Create Character");
++            BuildNote(d, 1880, 104);
++            return;
++        }
++        if (!started_) Begin();
++        Input();
++        if (!open.load()) return;
++        stage_.Start();
++        stage_.Set(look_, yaw_, zoom_);
++        if (!tex_ready_) { tex_.Create(ImTextureFormat_RGBA32, Stage::W, Stage::H); std::memset(tex_.GetPixels(), 0, static_cast<size_t>(tex_.GetSizeInBytes())); tex_.SetStatus(ImTextureStatus_WantCreate); ImGui::RegisterUserTexture(&tex_); tex_ready_ = true; }
++        if (tex_.Status == ImTextureStatus_OK && stage_.Take(px_) && px_.size() == static_cast<size_t>(Stage::W) * Stage::H) {
++            std::memcpy(tex_.GetPixels(), px_.data(), px_.size() * 4);
++            tex_.UpdateRect = {0, 0, static_cast<unsigned short>(Stage::W), static_cast<unsigned short>(Stage::H)};
++            tex_.Updates.resize(0);
++            tex_.Updates.push_back(tex_.UpdateRect);
++            tex_.SetStatus(ImTextureStatus_WantUpdates);
++        }
++        const ImU32 accent = C(look_.energy), white = IM_COL32(238, 242, 255, 255), dim = IM_COL32(154, 166, 200, 255), line = IM_COL32(43, 53, 85, 255), ink = IM_COL32(12, 16, 32, 255), dark = IM_COL32(20, 16, 6, 255);
++        d.AddRectFilled(vp->Pos, {vp->Pos.x + vp->Size.x, vp->Pos.y + vp->Size.y}, ink);
++        d.AddQuadFilled(P(1018, 0), P(1920, 0), P(1920, 1080), P(728, 1080), IM_COL32(27, 37, 71, 255));
++        for (int y = 0; y < 34; ++y) for (int x = 0; x < 52; ++x) if (const int a = 26 - y / 2 - (52 - x) / 4; a > 2) d.AddCircleFilled(P(985 + x * 18.f, 9 + y * 18.f), 2.4f * k_, IM_COL32(255, 255, 255, a), 8);
++        d.AddQuadFilled(P(1572, 0), P(1584, 0), P(1312, 1010), P(1300, 1010), accent);
++        d.AddQuadFilled(P(1600, 0), P(1606, 0), P(1336, 1010), P(1330, 1010), C(look_.energy, 115));
++        Text(d, 58, 36, 52, white, "Create Character");
++        for (int c = 0; c < CatCount; ++c) {
++            const float y = 132 + c * 76.f;
++            if (c == cat_) d.AddQuadFilled(P(56, y), P(318, y), P(294, y + 70), P(56, y + 70), accent); else d.AddRectFilled(P(56, y), P(292, y + 70), IM_COL32(18, 24, 43, 204));
++            Text(d, 78, y + 21, 26, c == cat_ ? dark : dim, CatName[c]);
++        }
++        d.AddImage(tex_.GetTexRef(), P(1148, 92), P(1148 + 560, 92 + 734));
++        DrawGrid(d, accent, white, dim, line, dark);
++        d.AddRectFilled(P(1040, 846), P(1470, 986), IM_COL32(12, 16, 32, 228));
++        d.AddRect(P(1040, 846), P(1470, 986), line, 0, 0, 2 * k_);
++        Text(d, 1062, 862, 21, dim, "Play style");
++        Text(d, 1255, 894, 34, white, styles[look_.style].name, 1);
++        Text(d, 1062, 944, 19, dim, styles[look_.style].ready ? "Ready: sets the moves and idle stance." : "Preview only: cannot be saved yet.");
++        d.AddRectFilled(P(1490, 846), P(1864, 986), IM_COL32(12, 16, 32, 228));
++        d.AddRect(P(1490, 846), P(1864, 986), line, 0, 0, 2 * k_);
++        Text(d, 1512, 862, 21, dim, "Energy color");
++        for (size_t i = 0; i < EnergyColors().size(); ++i) {
++            const ImVec2 c = P(1530 + i * 42.f, 914);
++            d.AddCircleFilled(c, 17 * k_, C(EnergyColors()[i]), 28);
++            if (EnergyColors()[i] == look_.energy) d.AddCircle(c, 21 * k_, IM_COL32_WHITE, 30, 3.5f * k_);
++        }
++        Text(d, 1512, 944, 19, dim, "One color for ki, dash and attacks.");
++        d.AddRectFilled({vp->Pos.x, P(0, 1010).y}, {vp->Pos.x + vp->Size.x, vp->Pos.y + vp->Size.y}, IM_COL32(7, 10, 21, 255));
++        float x = 56;
++        Button(d, x, 0, colors_ ? "Use color" : "Wear");
++        Button(d, x, 1, "Back");
++        if (HasColors() && Count()) Button(d, x, 2, colors_ ? "Parts" : "Colors");
++        Button(d, x, 3, "Save");
++        Button(d, x, 4, "Category");
++        Button(d, x, 5, "Turn");
++        Button(d, x, 6, "Zoom");
++        if (confirm_) {
++            d.AddRectFilled(vp->Pos, {vp->Pos.x + vp->Size.x, vp->Pos.y + vp->Size.y}, IM_COL32(5, 7, 16, 190));
++            d.AddRectFilled(P(600, 400), P(1320, 660), IM_COL32(21, 27, 48, 255));
++            d.AddRect(P(600, 400), P(1320, 660), accent, 0, 0, 3 * k_);
++            char s[32];
++            std::snprintf(s, sizeof s, "Custom %02d", slot_);
++            Text(d, 960, 432, 28, dim, "Save this character as", 1);
++            Text(d, 960, 484, 52, white, s, 1);
++            d.AddTriangleFilled(P(676, 512), P(704, 494), P(704, 530), accent);
++            d.AddTriangleFilled(P(1244, 512), P(1216, 494), P(1216, 530), accent);
++            std::error_code ec;
++            char file[24];
++            std::snprintf(file, sizeof file, "slot-%02d.json", slot_);
++            Text(d, 960, 572, 23, dim, fs::exists(root / "characters" / file, ec) ? "This replaces the character saved there." : "This slot is free.", 1);
++            Text(d, 960, 612, 23, white, fs::exists(root / "characters" / file, ec) ? "Cross: save     Square: load it     Circle: cancel" : "Cross: save     Circle: cancel", 1);
++        }
++        if (!confirm_) BuildNote(d, 1880, 24);
++        if (!note_.empty() && Now() - note_ms_ < 5000) {
++            const float w = font_->CalcTextSizeA(25 * k_, FLT_MAX, 0, note_.c_str()).x / k_ + 48;
++            d.AddRectFilled(P(960 - w / 2, 34), P(960 + w / 2, 88), accent);
++            Text(d, 960, 48, 25, dark, note_, 1);
++        }
++    }
++
++private:
++    void DrawGrid(ImDrawList& d, ImU32 accent, ImU32 white, ImU32 dim, ImU32 line, ImU32 dark) {
++        Text(d, 336, 136, 30, white, CatName[cat_]);
++        const int n = Count(), cols = cat_ == Style || cat_ == Body ? 2 : 4, rows = cols == 2 ? 7 : 4;
++        const float gap = 12, cw = (664 - gap * (cols - 1)) / cols, ch = cols == 2 ? 82.f : 154.f;
++        if (n) {
++            Text(d, 1000, 142, 21, dim, std::to_string(cursor_ + 1) + " of " + std::to_string(n), 2);
++            const int top = std::clamp(cursor_ / cols - rows / 2, 0, std::max(0, (n + cols - 1) / cols - rows));
++            const auto list = cat_ == Style || cat_ == Body ? std::vector<const Item*>{} : List();
++            for (int r = 0; r < rows; ++r) for (int c = 0; c < cols; ++c) {
++                const int i = (top + r) * cols + c;
++                if (i >= n) break;
++                const float x = 336 + c * (cw + gap), y = 182 + r * (ch + gap);
++                const bool on = i == cursor_, worn = cat_ == Style ? i == look_.style : cat_ == Body ? i == look_.body : cat_ == Outfits ? WearsSet(*list[i]) : list[i]->code == look_.code[cat_];
++                d.AddRectFilled(P(x, y), P(x + cw, y + ch), on ? IM_COL32(38, 48, 79, 255) : IM_COL32(21, 27, 48, 255));
++                d.AddRect(P(x, y), P(x + cw, y + ch), on ? accent : line, 0, 0, (on ? 4.f : 2.f) * k_);
++                if (list.empty()) Text(d, x + cw / 2, y + 26, 27, on ? white : dim, cat_ == Style ? styles[i].name : i ? "Female" : "Male", 1);
++                else {
++                    if (list[i]->icon) {
++                        auto it = icons_.find(list[i]->code);
++                        if (it == icons_.end()) { it = icons_.emplace(list[i]->code, ImGui::RefCountedTexture::DecodePngFile(root / "icons" / (list[i]->code + ".png"))).first; }
++                        if (it->second) d.AddImage(it->second.GetTexture().im_id, P(x + (cw - 148) / 2, y + 4), P(x + (cw + 148) / 2, y + 152));
++                    }
++                    Text(d, x + 9, y + 7, 17, on ? accent : dim, list[i]->code.substr(3));
++                    if (cat_ == Tops && list[i]->whole) Text(d, x + cw - 9, y + 7, 17, accent, "Set", 2);
++                }
++                if (cat_ == Style && styles[i].ready) Text(d, x + 10, y + ch - 24, 17, accent, "Ready");
++                if (worn) { d.AddRectFilled(P(x + cw - 62, y + ch - 28), P(x + cw, y + ch), accent); Text(d, x + cw - 31, y + ch - 24, 17, dark, list.empty() ? "On" : "Worn", 1); }
++            }
++        }
++        if (cat_ == Outfits) Text(d, 336, 872, 21, dim, "Wears the whole costume. Color each piece under Tops, Bottoms, Arms and Shoes.");
++        if (!HasColors()) return;
++        const auto sw = Swatches();
++        const float y0 = n ? 866.f : 200.f;
++        const Rgb cur = cat_ == Body ? look_.skin : cat_ == Energy ? look_.energy : look_.col[cat_][zone_];
++        Text(d, 336, y0 + 6, 23, colors_ ? white : dim, Zones() > 1 ? "Color " + std::to_string(zone_ + 1) : cat_ == Body ? "Skin" : "Color");
++        const int per = sw.size() > 16 ? 17 : static_cast<int>(sw.size());   // up to three rows
++        const float step = sw.size() > 16 ? 33.f : 44.f, s = step - 7, high = sw.size() > 16 ? 30.f : 36.f;
++        for (size_t i = 0; i < sw.size(); ++i) {
++            const float x = 440 + (i % per) * step, y = y0 + (i / per) * (high + 9);
++            d.AddRectFilled(P(x, y), P(x + s, y + high), C(sw[i]));
++            if (i == 0 && sw.size() == 49) d.AddCircle(P(x + s / 2, y + high / 2), 5 * k_, IM_COL32_WHITE, 12, 2 * k_);
++            if (sw[i] == cur) d.AddRect(P(x - 3, y - 3), P(x + s + 3, y + high + 3), IM_COL32_WHITE, 0, 0, 3 * k_);
++            if (colors_ && static_cast<int>(i) == swatch_) d.AddRect(P(x - 6, y - 6), P(x + s + 6, y + high + 6), accent, 0, 0, 3 * k_);
++        }
++    }
++};
++} // namespace JStarsCreator
+--- /dev/null
++++ b/project/runtime/windows_port/custom_roster.hpp
+@@ -0,0 +1,1569 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++#include <set>
++#include "mods.hpp"
++#include "training_hooks.hpp"
++#include "training_runtime.hpp"
++#include "stage_trace.hpp"
++#include "destroyed_stage.hpp"
++#include "replus_color_palette_ui.hpp"
++#include "replus_naruto_clone.hpp"
++#include "core/libraries/kernel/memory.h"
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cstdio>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <mutex>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <unordered_map>
++#include <vector>
++
++namespace JStarsCustomRoster {
++
++namespace fs = std::filesystem;
++
++inline constexpr int CustomCharBaseId = 1000;
++inline constexpr int CustomMapBaseId  = 100;
++inline constexpr int MaxGridCols      = 128;
++// Merged UI texture numbering written by the Mod Loader (see AddonUiMerger.cs):
++//   Character Select portrait  : _rgb8_256_chara_ico_{CustomCharTextureBase + ui_slot}.png  (progress_character_img_ALL)
++//   Stage Select preview/logo  : 512_256_map_ico_{CustomMapTextureBase + ui_slot}.png,
++//                                _rgb8_512_256_map_ico_tx_{CustomMapTextureBase + ui_slot}.png (progress_scene_map_select_*)
++inline constexpr int CustomCharTextureBase = 1000;
++inline constexpr int CustomMapTextureBase  = 100;
++
++struct CustomCharacter {
++    std::string id;
++    std::string name;
++    std::u16string name_u16;
++    std::string author;
++    int base_character_id{0};
++    int ui_slot{0};
++    int tag{0};                                       // names this version of the fighter's files to the game's loaders; a rebuilt fighter gets a new one
++    std::string stamp;                                // files, sizes and times the tag stands for
++    std::unordered_map<std::string, fs::path> files; // normalized rel under data/PS4/ -> host path
++};
++
++// A stage's own fog and tone, from map00_look.json beside its map00_v.pak. Without the file the base stage's look stays.
++struct StageLook {
++    bool set{};
++    std::array<float, 5> tone{};
++    std::array<float, 6> fog{};                        // height, start, distance power, falloff, density, most
++    std::array<unsigned char, 3> fog_rgb{};
++};
++
++struct CustomMap {
++    StageLook look;
++    std::string id;
++    std::string name;
++    std::u16string name_u16;
++    std::string author;
++    int base_map_id{0};
++    int ui_slot{0};
++    float view_distance{5000.f};                      // metres
++    std::unordered_map<std::string, fs::path> files; // normalized rel under data/PS4/ -> host path
++};
++
++inline std::recursive_mutex gate;
++inline uintptr_t base{};
++inline bool loaded{};
++inline bool live_updates{};                           // the character creator can add fighters while the game runs
++inline std::atomic<bool> reload_pending{false};       // set when a fighter was built; taken up on the next entry to Character Select
++inline fs::path roster_folder;
++inline int next_tag{1};
++inline std::vector<CustomCharacter> characters;
++inline std::vector<CustomMap> maps;
++inline fs::path ui_srd_path;   // standalone Add-on UI texture pack written by the Mod Loader (custom-ui.srd/.srdv)
++inline fs::path ui_srdv_path;
++
++// Extended native Character Select grid buffers (4 rows per column)
++inline int grid_custom[MaxGridCols][4]{};
++inline int grid_base[MaxGridCols][4]{};
++inline bool grid_ready{false};
++
++// Live selection state across all 6 battle seats (0..3 playable, 4..5 support)
++inline std::array<int, 6> seat_custom_char{-1, -1, -1, -1, -1, -1};
++inline int selected_map_index{-1};  // -1 = vanilla, 0..M-1 = custom map
++inline int active_map_index{-1};    // committed map for current/next battle
++
++// Menu visibility tracking (timestamps for optional L2/R2 quick-cycle fallback)
++inline std::atomic<int64_t> last_css_tick_ms{0};
++inline std::atomic<int64_t> last_stage_tick_ms{0};
++inline std::atomic<int> stage_panel_state{0};
++inline std::atomic<int> stage_preview_map{-1};
++
++// Pad edge detection per controller
++inline std::array<uint32_t, 2> prev_pad{0, 0};
++inline constexpr uint32_t PadL2 = 0x100u;
++inline constexpr uint32_t PadR2 = 0x200u;
++
++// Active per-match file override table (normalized lowercase rel path under data/PS4/ -> host file path)
++// Used for active Custom Map overrides (Custom Characters load per-seat via isolated custom_char/<idx>/ paths!)
++inline std::unordered_map<std::string, fs::path> active_overrides;
++
++// Thread-local custom character index active during BattleResourceManager::LoadSeat (0x97a40)
++inline thread_local int tl_loading_custom_char{-1};
++
++// Hooks
++inline JStarsTraining::EntryHook css_hook;
++inline JStarsTraining::EntryHook binder_find_hook;
++inline void (*observe_file)(const char*){};   // every file name the game looks up (creator screen: which menu is open)
++inline JStarsTraining::EntryHook binder_size_hook;
++inline JStarsTraining::EntryHook fallback_confirm_hook;
++inline JStarsTraining::EntryHook fallback_render_hook;
++
++// Native Character Select grid & name hooks
++inline JStarsTraining::EntryHook build_grid_hook;
++inline JStarsTraining::EntryHook confirm_slot_hook;
++inline JStarsTraining::EntryHook portrait_icon_hook;
++inline JStarsTraining::EntryHook series_logo_hook;
++inline JStarsTraining::EntryHook chara_name_hook;
++inline JStarsTraining::EntryHook seat_portrait_hook;
++
++// Per-seat independent battle character loading & Battle HUD name hooks
++inline JStarsTraining::EntryHook load_seat_hook;
++inline JStarsTraining::EntryHook set_file_path_hook;
++inline JStarsTraining::EntryHook battle_hud_names_hook;
++
++// Native Stage Select carousel hooks
++inline JStarsTraining::EntryHook stage_dispatch_hook;
++inline JStarsTraining::EntryHook stage_thumb_hook;
++inline JStarsTraining::EntryHook stage_label_static_hook;
++inline JStarsTraining::EntryHook stage_label_slide_hook;
++
++// Expanded Geometry / VRAM / Main / Dynamic Packet memory limit hooks (always active!)
++// ---------------------------------------------------------------- Large Add-on Stages
++// The battle stage has one fixed block per file: 43.74 MB for map*_v.pak and 5.04 MB for map*_m.pak. Both follow the largest
++// installed Add-on Stage, so a stage can carry its source's full geometry and textures. Sizes come from the packs' own headers.
++inline constexpr uint32_t StageVideoBlock = 0x2bbe000u;
++inline constexpr uint32_t StageMainBlock  = 0x509000u;
++inline uint64_t largest_stage_video{};
++inline uint64_t largest_stage_main{};
++
++/// Bytes a pack needs in memory: unpacked in place, so the larger of the stored and the unpacked size, plus slack.
++inline uint64_t PackMemory(const fs::path& path) {
++    std::error_code ec;
++    const uint64_t stored = fs::file_size(path, ec);
++    if (ec) return 0;
++    unsigned char h[32]{};
++    std::ifstream f(path, std::ios::binary);
++    f.read(reinterpret_cast<char*>(h), sizeof(h));
++    uint64_t unpacked = 0;
++    if (f.gcount() == sizeof(h) && std::memcmp(h, "$CMP", 4) == 0) {
++        unpacked = (uint64_t(h[16]) << 24) | (uint64_t(h[17]) << 16) | (uint64_t(h[18]) << 8) | h[19];
++    }
++    return (std::max(stored, unpacked) + 0x40000ull + 0xffffull) & ~0xffffull;
++}
++
++inline void MeasureStages() {
++    largest_stage_video = largest_stage_main = 0;
++    for (const auto& m : maps) {
++        for (const auto& [rel, host] : m.files) {
++            if (rel.find("map/battle_map/map") == std::string::npos) continue;
++            if (rel.ends_with("_v.pak")) largest_stage_video = std::max(largest_stage_video, PackMemory(host));
++            else if (rel.ends_with("_m.pak") && rel.find("_param_") == std::string::npos) largest_stage_main = std::max(largest_stage_main, PackMemory(host));
++        }
++    }
++    // The console's video heap holds 3,072 MB in total; a stage may use up to 2,048 MB of it.
++    largest_stage_video = std::min<uint64_t>(largest_stage_video, 2048ull * 1024 * 1024);
++    largest_stage_main = std::min<uint64_t>(largest_stage_main, 11ull * 1024 * 1024);      // inside the 12 MB battle block
++}
++
++/// View distance: the game draws up to 5 km. Imported stages have scenery (and their sky) much further out.
++inline JStarsTraining::EntryHook post_effect_hook;
++inline std::atomic<const StageLook*> active_look{};
++
++// The post effect settings are shared by every stage with the same number: the game gets an edited copy, never edited data.
++inline void __attribute__((sysv_abi)) PostEffectHook(char* self) {
++    using Native = void(__attribute__((sysv_abi))*)(char*);
++    const auto native = reinterpret_cast<Native>(post_effect_hook.Original());
++    const auto* look = active_look.load(std::memory_order_acquire);
++    auto*& data = *reinterpret_cast<char**>(self + 0x58);
++    constexpr size_t Size = 0x320;
++    if (!look || !data || std::memcmp(data, "POSTPROCESSENTRYafter drawing map&", 34) != 0 ||
++        std::memcmp(data + 0x1f0, "[003]ZFog", 9) != 0 || std::memcmp(data + 0x150, "[002]Exponential", 16) != 0) {
++        native(self);
++        return;
++    }
++    alignas(16) static thread_local char copy[Size];
++    std::memcpy(copy, data, Size);
++    std::memcpy(copy + 0x58, look->tone.data(), 20);
++    const int off = 0, on = 1;
++    std::memcpy(copy + 0x1f0 + 0x48, &off, 4);         // the base stage's distance fog
++    std::memcpy(copy + 0x150 + 0x48, &on, 4);
++    std::memcpy(copy + 0x150 + 0x60, look->fog.data(), 24);
++    std::memcpy(copy + 0x150 + 0x78, look->fog_rgb.data(), 3);
++    char* const stock = data;
++    data = copy;
++    native(self);
++    data = stock;
++}
++
++inline void SetViewDistance(float far_clip) {
++    static float current = 5000.f;
++    if (!base || current == far_clip) return;
++    std::vector<unsigned char> was(4), now(4);
++    std::memcpy(was.data(), &current, 4);
++    std::memcpy(now.data(), &far_clip, 4);
++    const size_t at[] = {0x79f4b, 0x79f62, 0x2ae63b};
++    for (const size_t rva : at) {
++        if (std::memcmp(reinterpret_cast<const void*>(base + rva), was.data(), 4) != 0) {
++            std::printf("JSTARS_CUSTOM_ROSTER view distance: unexpected code at 0x%zx, left alone\n", rva);
++            std::fflush(stdout);
++            return;
++        }
++    }
++    for (const size_t rva : at) {
++        auto* p = reinterpret_cast<void*>(base + rva);
++        DWORD old{}, ignored{};
++        if (!VirtualProtect(p, 4, PAGE_EXECUTE_READWRITE, &old)) return;
++        std::memcpy(p, now.data(), 4);
++        VirtualProtect(p, 4, old, &ignored);
++        FlushInstructionCache(GetCurrentProcess(), p, 4);
++    }
++    current = far_clip;
++    std::printf("JSTARS_CUSTOM_ROSTER view distance %.0f m\n", far_clip);
++    std::fflush(stdout);
++}
++
++// The stage collision grid keeps up to 16 entries per cell; the 16th is an overflow group taken from a spare pool.
++// Same behaviour as the game's own function at 0x3e3e80, but a damaged cell is reported instead of followed.
++inline void* __attribute__((sysv_abi)) GridCellForInsert(char* grid, char* cell) {
++    const auto pool = *reinterpret_cast<char**>(grid + 0x48);
++    const auto count = [](char* c) -> int& { return *reinterpret_cast<int*>(c + 0x40); };
++    static int reports = 0;
++    for (int depth = 0; count(cell) >= 16; ++depth) {
++        char* next = nullptr;
++        for (int i = 0; i < 16 && !next; ++i)
++            if (*reinterpret_cast<char**>(cell + 0x60 + 0x18 * i) == pool) next = *reinterpret_cast<char**>(cell + 0x58 + 0x18 * i);
++        if (!next || depth > 100000) {
++            if (reports++ < 4) {
++                std::printf("JSTARS_GRID bad cell %p depth %d count %d pool %p spare %d root %p\n", (void*)cell, depth, count(cell), (void*)pool,
++                            *reinterpret_cast<int*>(grid + 0x10), *reinterpret_cast<void**>(grid + 0x40));
++                std::fflush(stdout);
++            }
++            count(cell) = 15;
++            break;
++        }
++        cell = next;
++    }
++    if (count(cell) < 15) return cell;
++    int* used = *reinterpret_cast<int**>(grid + 0x50);
++    const int spare = *reinterpret_cast<int*>(grid + 0x10);
++    int k = 0;
++    while (k < spare && used[k]) ++k;
++    if (k >= spare) {
++        if (reports++ < 4) { std::printf("JSTARS_GRID spare groups exhausted (%d)\n", spare); std::fflush(stdout); }
++        count(cell) = 14;
++        return cell;
++    }
++    used[k] = 1;
++    char* g = pool + size_t(k) * 0x1d0;
++    *reinterpret_cast<int*>(g + 0x20) = 1;
++    *reinterpret_cast<int*>(g + 0x24) = 1;
++    *reinterpret_cast<int*>(g + 0x28) = 1;
++    *reinterpret_cast<char**>(g + 0x30) = cell;
++    *reinterpret_cast<void**>(g + 0x38) = nullptr;
++    *reinterpret_cast<int*>(g + 0x40) = 0;
++    *reinterpret_cast<void**>(g + 0x48) = nullptr;
++    const int n = count(cell);
++    *reinterpret_cast<int*>(cell + 0x50 + 0x18 * n) = 0;
++    *reinterpret_cast<char**>(cell + 0x58 + 0x18 * n) = g;
++    *reinterpret_cast<char**>(cell + 0x60 + 0x18 * n) = pool;
++    count(cell) = n + 1;
++    for (char* c = cell; c && !*reinterpret_cast<int*>(c + 0x28); c = *reinterpret_cast<char**>(c + 0x30)) *reinterpret_cast<int*>(c + 0x28) = 1;
++    return g;
++}
++
++inline JStarsTraining::EntryHook subheap_init_hook;
++inline JStarsTraining::EntryHook dynamic_packet_init_hook;
++inline JStarsTraining::EntryHook alloc_slot_block_hook;
++
++inline void __attribute__((sysv_abi)) SubHeapInitHook(
++    void* self, int heap_idx, uint32_t size, uint32_t align, int flags) {
++    using Native = void(__attribute__((sysv_abi))*)(void*, int, uint32_t, uint32_t, int);
++    uint32_t expanded = size;
++    if (size > 0) {
++        if (heap_idx == 2) {
++            // IORAM (_i.pak geometry buffers, 1,024 MB master heap):
++            // Vanilla Battle/CSS fighters are choked to 0x87000 (540 KB), Map to 0x1a3000 (1.64 MB), Common to 0x2c6000 (2.77 MB).
++            // Permanent pools are 0x1e0000 (1.88 MB x6). Keep total well below 400 MB / 1,024 MB!
++            if (size == 0x87000u || size == 0x1a3000u || size == 0x2c6000u) {
++                expanded = 24u * 1024u * 1024u; // 24 MB Geometry pool per fighter/map (45x vanilla!)
++            } else if (size >= 0x400000u) {
++                expanded = std::min<uint32_t>(size * 2u, 32u * 1024u * 1024u);
++            } else if (size >= 0x100000u) {
++                expanded = 8u * 1024u * 1024u; // 8 MB for permanent 1.88 MB pools
++            }
++        } else if (heap_idx == 3) {
++            // VRAM (_v.pak textures & vertex buffers, 3,072 MB master heap):
++            // Only expand large Character/Map pools (>= 16 MB) to 64 MB - 128 MB; leave small UI/permanent pools untouched.
++            if (size >= 0x1000000u) {
++                const uint64_t scaled = static_cast<uint64_t>(size) * 2ull;
++                expanded = static_cast<uint32_t>(std::min<uint64_t>(
++                    std::max<uint64_t>(scaled, 64ull * 1024ull * 1024ull),
++                    128ull * 1024ull * 1024ull));
++            }
++            if (size == StageVideoBlock && largest_stage_video) {
++                expanded = std::max<uint32_t>(expanded, static_cast<uint32_t>((largest_stage_video + 0x1000000ull + 0xfffffull) & ~0xfffffull));
++            }
++        } else if (heap_idx == 0) {
++            // Main RAM (_m.pak models/skeletons) ONLY has a 240 MB (0x0f000000) master heap!
++            // NEVER expand small permanent/UI pools (< 3 MB). Only expand Character/Map pools (>= 3 MB) to 12 MB
++            // so total Battle Main usage stays ~126 MB / 240 MB (>110 MB free!).
++            if (size >= 0x300000u && size < 0xC00000u) {
++                expanded = 12u * 1024u * 1024u;
++            }
++        }
++        if (expanded != size) {
++            std::printf("JSTARS_MEM_EXPAND subheap heap=%d orig=0x%x (%.2f MB) -> expanded=0x%x (%.2f MB)\n",
++                        heap_idx, size, size / 1048576.0, expanded, expanded / 1048576.0);
++            std::fflush(stdout);
++        }
++    }
++    reinterpret_cast<Native>(subheap_init_hook.Original())(self, heap_idx, expanded, align, flags);
++}
++
++inline void __attribute__((sysv_abi)) DynamicPacketInitHook(void* app, void* cfg) {
++    using Native = void(__attribute__((sysv_abi))*)(void*, void*);
++    if (cfg) {
++        auto* pkt_size = reinterpret_cast<uint32_t*>(reinterpret_cast<uintptr_t>(cfg) + 0x40);
++        auto* vid_size = reinterpret_cast<uint32_t*>(reinterpret_cast<uintptr_t>(cfg) + 0x48);
++        const uint32_t orig_pkt = *pkt_size;
++        const uint32_t orig_vid = *vid_size;
++        if (orig_pkt > 0 && orig_pkt < 0x1000000u) *pkt_size = 0x1000000u; // 6 MB -> 16 MB (x3 = 48 MB)
++        if (orig_vid > 0 && orig_vid < 0x800000u)  *vid_size = 0x800000u;  // 256 KB -> 8 MB (x2 = 16 MB)
++        std::printf("JSTARS_MEM_EXPAND dynamic_packet pkt=0x%x->0x%x vid=0x%x->0x%x\n",
++                    orig_pkt, *pkt_size, orig_vid, *vid_size);
++        std::fflush(stdout);
++    }
++    reinterpret_cast<Native>(dynamic_packet_init_hook.Original())(app, cfg);
++}
++
++inline void __attribute__((sysv_abi)) AllocSlotBlockHook(
++    void* loader, int mem_type, int slot_idx, uint32_t size, uint32_t align) {
++    using Native = void(__attribute__((sysv_abi))*)(void*, int, int, uint32_t, uint32_t);
++    uint32_t expanded = size;
++    if (loader && size > 0) {
++        const int pool_id = JStarsMotionProbe::Field<int>(loader, 0x20);
++        if (mem_type == 1 && size == StageVideoBlock) {
++            expanded = std::max<uint32_t>(size, static_cast<uint32_t>(largest_stage_video));
++        } else if (mem_type == 0 && size == StageMainBlock) {
++            expanded = std::max<uint32_t>(size, static_cast<uint32_t>(largest_stage_main));
++        } else if (pool_id >= 16 && pool_id <= 21) {
++            // Battle Character Slots 1..6 (0x28a780 calls 0x293e70 with hardcoded 0x5b0800 / 0x1004000 / 0x87000!)
++            if (mem_type == 2 && size >= 0x40000u) {
++                expanded = std::max<uint32_t>(size, 20u * 1024u * 1024u); // Geometry (_i.pak): 540 KB -> 20 MB (inside 24 MB SubHeap)
++            } else if (mem_type == 1 && size >= 0x800000u) {
++                expanded = std::max<uint32_t>(size, 48u * 1024u * 1024u); // Textures (_v.pak): 16 MB -> 48 MB (inside 64 MB SubHeap)
++            } else if (mem_type == 0 && size >= 0x100000u) {
++                expanded = std::max<uint32_t>(size, 9u * 1024u * 1024u);  // Metadata (_m.pak): 5.7/1.4 MB -> 9 MB (inside 12 MB SubHeap)
++            }
++        } else if (pool_id == 15) {
++            // Battle Map / Stage pool
++            if (mem_type == 2 && size >= 0x80000u) {
++                expanded = std::min<uint32_t>(size * 6u, 20u * 1024u * 1024u);
++            } else if (mem_type == 1 && size >= 0x800000u) {
++                expanded = std::min<uint32_t>(size * 2u, 64u * 1024u * 1024u);
++            } else if (mem_type == 0 && size >= 0x100000u) {
++                expanded = std::min<uint32_t>(size, 9u * 1024u * 1024u);
++            }
++        }
++        if (expanded != size) {
++            std::printf("JSTARS_MEM_EXPAND slot_block pool=%d type=%d slot=%d orig=0x%x -> expanded=0x%x\n",
++                        pool_id, mem_type, slot_idx, size, expanded);
++            std::fflush(stdout);
++        }
++    }
++    reinterpret_cast<Native>(alloc_slot_block_hook.Original())(loader, mem_type, slot_idx, expanded, align);
++}
++
++inline int64_t NowMs() {
++    using namespace std::chrono;
++    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
++}
++
++inline std::u16string Utf8ToU16(std::string_view s) {
++    std::u16string out;
++    out.reserve(s.size());
++    size_t i = 0;
++    while (i < s.size()) {
++        unsigned char c = static_cast<unsigned char>(s[i]);
++        uint32_t cp = 0;
++        if (c < 0x80) {
++            cp = c;
++            i += 1;
++        } else if ((c & 0xE0) == 0xC0 && i + 1 < s.size()) {
++            cp = ((c & 0x1F) << 6) | (static_cast<unsigned char>(s[i + 1]) & 0x3F);
++            i += 2;
++        } else if ((c & 0xF0) == 0xE0 && i + 2 < s.size()) {
++            cp = ((c & 0x0F) << 12) | ((static_cast<unsigned char>(s[i + 1]) & 0x3F) << 6) |
++                 (static_cast<unsigned char>(s[i + 2]) & 0x3F);
++            i += 3;
++        } else if ((c & 0xF8) == 0xF0 && i + 3 < s.size()) {
++            cp = ((c & 0x07) << 18) | ((static_cast<unsigned char>(s[i + 1]) & 0x3F) << 12) |
++                 ((static_cast<unsigned char>(s[i + 2]) & 0x3F) << 6) |
++                 (static_cast<unsigned char>(s[i + 3]) & 0x3F);
++            i += 4;
++        } else {
++            cp = '?';
++            i += 1;
++        }
++        if (cp <= 0xFFFF) {
++            out.push_back(static_cast<char16_t>(cp));
++        } else {
++            cp -= 0x10000;
++            out.push_back(static_cast<char16_t>(0xD800 | (cp >> 10)));
++            out.push_back(static_cast<char16_t>(0xDC00 | (cp & 0x3FF)));
++        }
++    }
++    return out;
++}
++
++inline std::string NormalizeRel(std::string_view input) {
++    std::string s;
++    s.reserve(input.size());
++    for (char c : input) {
++        if (c == '\\') c = '/';
++        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
++        s.push_back(c);
++    }
++    while (!s.empty() && s.front() == '/') s.erase(s.begin());
++    const std::string_view prefixes[] = {"app0/", "data/ps4/", "ps4/"};
++    bool stripped = true;
++    while (stripped) {
++        stripped = false;
++        for (auto p : prefixes) {
++            if (s.size() > p.size() && std::string_view(s).starts_with(p)) {
++                s.erase(0, p.size());
++                stripped = true;
++            }
++        }
++    }
++    return s;
++}
++
++inline void RebuildActiveOverridesLocked() {
++    active_overrides.clear();
++    // Apply active custom map (only 1 stage is active per match).
++    // Custom characters load per-seat via isolated virtual paths (custom_char/<idx>/...)
++    // so vanilla fighters and multiple custom fighters can fight in the exact same match!
++    if (active_map_index >= 0 && static_cast<size_t>(active_map_index) < maps.size()) {
++        for (const auto& [rel, host] : maps[active_map_index].files) {
++            active_overrides[rel] = host;
++        }
++    }
++}
++
++inline bool HasActiveOverride(std::string_view cri_path) {
++    if (!loaded) return false;
++    std::lock_guard lock(gate);
++    if (active_overrides.empty()) return false;
++    return active_overrides.find(NormalizeRel(cri_path)) != active_overrides.end();
++}
++
++inline std::optional<fs::path> ResolveDynamicHostPath(std::string_view mount_rel_path) {
++    if (!loaded) return std::nullopt;
++    std::lock_guard lock(gate);
++    const std::string key = NormalizeRel(mount_rel_path);
++
++    // 1. Check per-seat isolated custom character path: "custom_char/<idx>/<rel>"
++    static constexpr std::string_view kCharPrefix = "custom_char/";
++    if (key.size() > kCharPrefix.size() && std::string_view(key).starts_with(kCharPrefix)) {
++        const size_t slash = key.find('/', kCharPrefix.size());
++        if (slash != std::string::npos && slash > kCharPrefix.size()) {
++            try {
++                const size_t idx = static_cast<size_t>(std::stoul(key.substr(kCharPrefix.size(), slash - kCharPrefix.size())));
++                const std::string inner = key.substr(slash + 1);
++                const auto who = std::find_if(characters.begin(), characters.end(), [&](const CustomCharacter& c) { return static_cast<size_t>(c.tag) == idx; });
++                if (who != characters.end()) {
++                    auto it = who->files.find(inner);
++                    if (it != who->files.end()) {
++                        std::error_code ec;
++                        if (fs::is_regular_file(it->second, ec)) {
++                            return it->second;
++                        }
++                    }
++                }
++            } catch (...) {
++            }
++        }
++        return std::nullopt;
++    }
++
++    // 2. Check active custom map global overrides
++    if (active_overrides.empty()) return std::nullopt;
++    auto it = active_overrides.find(key);
++    if (it == active_overrides.end()) return std::nullopt;
++    std::error_code ec;
++    if (!fs::is_regular_file(it->second, ec)) return std::nullopt;
++    return it->second;
++}
++
++inline bool Load(const fs::path& game_folder) {
++    std::lock_guard lock(gate);
++    roster_folder = game_folder;
++    std::unordered_map<std::string, std::pair<int, std::string>> known;
++    for (const auto& c : characters) known[c.id] = {c.tag, c.stamp};
++    characters.clear();
++    maps.clear();
++    active_overrides.clear();
++    seat_custom_char.fill(-1);
++    selected_map_index = -1;
++    active_map_index = -1;
++    grid_ready = false;
++    loaded = false;
++
++    const fs::path manifest_path = game_folder / "custom-roster.json";
++    std::error_code ec;
++    if (!fs::is_regular_file(manifest_path, ec)) return false;
++
++    try {
++        std::ifstream f(manifest_path);
++        if (!f) return false;
++        const auto doc = JStarsMods::Json::parse(f);
++        if (doc.value("version", 0) != 1) return false;
++
++        if (doc.contains("characters") && doc["characters"].is_array()) {
++            for (const auto& item : doc["characters"]) {
++                CustomCharacter c;
++                c.id = item.value("id", "");
++                c.name = item.value("name", c.id);
++                c.name_u16 = Utf8ToU16(c.name);
++                c.author = item.value("author", "");
++                c.base_character_id = item.value("base_character_id", 0);
++                c.ui_slot = item.value("ui_slot", static_cast<int>(characters.size()));
++                if (item.contains("files") && item["files"].is_object()) {
++                    for (auto it = item["files"].begin(); it != item["files"].end(); ++it) {
++                        if (!it.value().is_string()) continue;
++                        const fs::path hp = fs::u8path(it.value().get<std::string>());
++                        if (fs::is_regular_file(hp, ec)) {
++                            c.files[NormalizeRel(it.key())] = hp;
++                            const auto size = fs::file_size(hp, ec);
++                            const auto time = fs::last_write_time(hp, ec);
++                            c.stamp += it.key() + ":" + std::to_string(size) + ":" + std::to_string(time.time_since_epoch().count()) + ";";
++                        }
++                    }
++                }
++                const auto old = known.find(c.id);
++                c.tag = old != known.end() && old->second.second == c.stamp ? old->second.first : next_tag++;
++                if (!c.name.empty() && !c.files.empty()) {
++                    characters.push_back(std::move(c));
++                }
++            }
++        }
++
++        if (doc.contains("maps") && doc["maps"].is_array()) {
++            for (const auto& item : doc["maps"]) {
++                CustomMap m;
++                m.id = item.value("id", "");
++                m.name = item.value("name", m.id);
++                m.name_u16 = Utf8ToU16(m.name);
++                m.author = item.value("author", "");
++                m.base_map_id = item.value("base_map_id", 0);
++                m.ui_slot = item.value("ui_slot", static_cast<int>(maps.size()));
++                if (item.contains("files") && item["files"].is_object()) {
++                    for (auto it = item["files"].begin(); it != item["files"].end(); ++it) {
++                        if (!it.value().is_string()) continue;
++                        const fs::path hp = fs::u8path(it.value().get<std::string>());
++                        if (fs::is_regular_file(hp, ec)) {
++                            m.files[NormalizeRel(it.key())] = hp;
++                        }
++                    }
++                }
++                m.view_distance = item.value("view_distance", 0.f);
++                if (!(m.view_distance >= 5000.f)) {
++                    // Stages past the game's own size limit are full source scenes: they need the long view.
++                    m.view_distance = 5000.f;
++                    for (const auto& [rel, host] : m.files) {
++                        if (rel.ends_with("_v.pak") && rel.find("battle_map/") != std::string::npos && PackMemory(host) > 128ull * 1024 * 1024) m.view_distance = 100000.f;
++                    }
++                }
++                for (const auto& [rel, host] : m.files) {
++                    if (!rel.ends_with("/map00_v.pak")) continue;
++                    std::ifstream in(host.parent_path() / "map00_look.json");
++                    if (!in) continue;
++                    const auto look = nlohmann::json::parse(in, nullptr, false);
++                    if (!look.is_object()) continue;
++                    try {
++                        m.look.tone = look.at("tone").get<std::array<float, 5>>();
++                        m.look.fog = look.at("fog").get<std::array<float, 6>>();
++                        m.look.fog_rgb = look.at("fog_rgb").get<std::array<unsigned char, 3>>();
++                        m.look.set = true;
++                    } catch (const std::exception& e) {
++                        std::printf("JSTARS_CUSTOM_ROSTER stage look ignored: %s\n", e.what());
++                    }
++                }
++                if (!m.name.empty() && !m.files.empty()) {
++                    maps.push_back(std::move(m));
++                }
++            }
++        }
++
++        ui_srd_path = fs::u8path(doc.value("ui_srd", std::string{}));
++        ui_srdv_path = fs::u8path(doc.value("ui_srdv", std::string{}));
++        MeasureStages();
++        loaded = !characters.empty() || !maps.empty();
++        std::printf("JSTARS_CUSTOM_ROSTER loaded characters=%zu maps=%zu path=%s\n",
++                    characters.size(), maps.size(), manifest_path.string().c_str());
++        std::fflush(stdout);
++        return loaded;
++    } catch (const std::exception& ex) {
++        std::fprintf(stderr, "JSTARS_CUSTOM_ROSTER error: %s\n", ex.what());
++        return false;
++    }
++}
++
++// Re-reads the roster while the game runs. Called on the game's own thread as Character Select builds its grid, when no match is loading.
++inline void ReloadLocked() {
++    static std::vector<std::vector<CustomCharacter>> retired;        // the game may still hold pointers to names
++    static std::vector<std::vector<CustomMap>> retired_maps;
++    std::array<std::string, 6> seats;
++    for (size_t s = 0; s < seats.size(); ++s)
++        if (const int i = seat_custom_char[s]; i >= 0 && static_cast<size_t>(i) < characters.size()) seats[s] = characters[static_cast<size_t>(i)].id;
++    const std::string map_id = active_map_index >= 0 && static_cast<size_t>(active_map_index) < maps.size() ? maps[static_cast<size_t>(active_map_index)].id : "";
++    const std::string picked_id = selected_map_index >= 0 && static_cast<size_t>(selected_map_index) < maps.size() ? maps[static_cast<size_t>(selected_map_index)].id : "";
++    const auto old_characters = characters;                         // names the tags to keep, and comes back if the file cannot be read
++    const auto old_maps = maps;
++    const bool was_loaded = loaded;
++    retired.push_back(std::move(characters));
++    retired_maps.push_back(std::move(maps));
++    characters = old_characters;
++    if (!Load(roster_folder) || characters.empty()) { characters = old_characters; maps = old_maps; loaded = was_loaded; }
++    for (size_t s = 0; s < seats.size(); ++s)
++        for (size_t i = 0; i < characters.size(); ++i) if (!seats[s].empty() && characters[i].id == seats[s]) seat_custom_char[s] = static_cast<int>(i);
++    for (size_t i = 0; i < maps.size(); ++i) {
++        if (!map_id.empty() && maps[i].id == map_id) active_map_index = static_cast<int>(i);
++        if (!picked_id.empty() && maps[i].id == picked_id) selected_map_index = static_cast<int>(i);
++    }
++    RebuildActiveOverridesLocked();
++    std::printf("JSTARS_CUSTOM_ROSTER reloaded characters=%zu maps=%zu\n", characters.size(), maps.size());
++    std::fflush(stdout);
++}
++
++// ---------------------------------------------------------------------------
++// Native UI helpers (texture registry lookup & widget texture assignment)
++// ---------------------------------------------------------------------------
++
++using UiGetFn          = void*(__attribute__((sysv_abi))*)(void*);
++using FindWidgetFn     = void*(__attribute__((sysv_abi))*)(void*, int);
++using FindTextureFn    = void*(__attribute__((sysv_abi))*)(void*, const char*);
++using SetWidgetTexFn   = void(__attribute__((sysv_abi))*)(void*, void*);
++
++inline void* PanelUi(void* panel) {
++    if (!panel) return nullptr;
++    const auto vtbl = *reinterpret_cast<uintptr_t*>(panel);
++    return (*reinterpret_cast<UiGetFn*>(vtbl + 0xa8))(panel);
++}
++
++// 0x3376a0: resource set -> texture by name (hash lookup, returns nullptr when missing)
++inline void* FindUiTexture(void* container, const char* name) {
++    if (!base || !container || !name) return nullptr;
++    return reinterpret_cast<FindTextureFn>(base + 0x3376a0)(container, name);
++}
++
++// Standalone Add-on UI texture set (portraits, Stage Select previews). The Mod Loader writes custom-ui.srd/.srdv;
++// we copy them into freshly allocated GPU-visible direct memory (no game buffer is touched or grown) and build a
++// texture set over it the same way Character Select builds its portrait set (0x109d4c: new 0x58, ctor 0x336560,
++// build 0x336730(set, srd, nullptr, srdv, allocator 0x336180())).
++inline void* custom_ui_set = nullptr;
++inline bool custom_ui_attempted = false;
++
++inline std::vector<uint8_t> ReadWholeFile(const fs::path& p) {
++    std::vector<uint8_t> data;
++    std::error_code ec;
++    if (p.empty() || !fs::is_regular_file(p, ec)) return data;
++    std::ifstream f(p, std::ios::binary);
++    data.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
++    return data;
++}
++
++inline void* CustomUiSet() {
++    if (custom_ui_set || custom_ui_attempted || !base) return custom_ui_set;
++    custom_ui_attempted = true;
++    const auto srd = ReadWholeFile(ui_srd_path);
++    const auto srdv = ReadWholeFile(ui_srdv_path);
++    if (srd.size() < 16 || std::memcmp(srd.data(), "$CFH", 4) != 0 || srdv.empty()) {
++        std::printf("JSTARS_CUSTOM_ROSTER custom_ui pack missing (srd=%zu srdv=%zu)\n", srd.size(), srdv.size());
++        std::fflush(stdout);
++        return nullptr;
++    }
++    const auto align64k = [](uint64_t x) { return (x + 0xffffull) & ~0xffffull; };
++    const uint64_t srd_len = align64k(srd.size());
++    const uint64_t total = srd_len + align64k(srdv.size());
++    namespace K = Libraries::Kernel;
++    s64 phys = 0;
++    s32 rc = K::sceKernelAllocateDirectMemory(0, static_cast<s64>(K::sceKernelGetDirectMemorySize()), total, 0x10000,
++                                              K::ORBIS_KERNEL_WC_GARLIC, &phys);
++    if (rc != 0) {
++        std::printf("JSTARS_CUSTOM_ROSTER custom_ui AllocateDirectMemory(0x%llx) failed rc=0x%x\n",
++                    static_cast<unsigned long long>(total), rc);
++        std::fflush(stdout);
++        return nullptr;
++    }
++    void* addr = nullptr;
++    rc = K::sceKernelMapDirectMemory(&addr, total, K::ORBIS_KERNEL_PROT_CPU_RW | K::ORBIS_KERNEL_PROT_GPU_RW, 0, phys,
++                                     0x10000);
++    if (rc != 0 || !addr) {
++        std::printf("JSTARS_CUSTOM_ROSTER custom_ui MapDirectMemory failed rc=0x%x\n", rc);
++        std::fflush(stdout);
++        return nullptr;
++    }
++    auto* mem = static_cast<uint8_t*>(addr);
++    std::memcpy(mem, srd.data(), srd.size());
++    std::memcpy(mem + srd_len, srdv.data(), srdv.size());
++
++    using NewFn = void*(__attribute__((sysv_abi))*)(size_t);
++    using CtorFn = void(__attribute__((sysv_abi))*)(void*);
++    using AllocatorFn = void*(__attribute__((sysv_abi))*)();
++    using BuildFn = void(__attribute__((sysv_abi))*)(void*, void*, void*, void*, void*);
++    void* set = reinterpret_cast<NewFn>(base + 0x3e8fb0)(0x58);
++    if (!set) return nullptr;
++    reinterpret_cast<CtorFn>(base + 0x336560)(set);
++    void* alloc = reinterpret_cast<AllocatorFn>(base + 0x336180)();
++    reinterpret_cast<BuildFn>(base + 0x336730)(set, mem, nullptr, mem + srd_len, alloc);
++    custom_ui_set = set;
++    std::printf("JSTARS_CUSTOM_ROSTER custom_ui set=%p mem=%p srd=%zu srdv=%zu\n", set, addr, srd.size(), srdv.size());
++    std::fflush(stdout);
++    return custom_ui_set;
++}
++
++inline int CustomCharTextureId(int custom_idx) {
++    if (custom_idx < 0 || static_cast<size_t>(custom_idx) >= characters.size()) return -1;
++    return CustomCharTextureBase + characters[static_cast<size_t>(custom_idx)].ui_slot;
++}
++
++// Merged portrait texture of a custom character from the Add-on UI set, or nullptr.
++inline void* CustomPortraitTexture(int custom_idx) {
++    const int tid = CustomCharTextureId(custom_idx);
++    if (tid < 0) return nullptr;
++    char name[64];
++    std::snprintf(name, sizeof(name), "_rgb8_256_chara_ico_%03d.png", tid);
++    void* tex = FindUiTexture(CustomUiSet(), name);
++    static int last_tid = -1;
++    static int last_found = -1;
++    if (tid != last_tid || static_cast<int>(tex != nullptr) != last_found) {
++        last_tid = tid;
++        last_found = tex != nullptr;
++        std::printf("JSTARS_CUSTOM_ROSTER portrait '%s' found=%d\n", name, tex ? 1 : 0);
++        std::fflush(stdout);
++    }
++    return tex;
++}
++
++// ---------------------------------------------------------------------------
++// Native Character Select Grid Integration (page 07/07 empty slots + 08/08+!)
++// ---------------------------------------------------------------------------
++
++inline void __attribute__((sysv_abi)) BuildCharacterGridHook(void* save_data) {
++    using Native = void(__attribute__((sysv_abi))*)(void*);
++    if (!base) {
++        reinterpret_cast<Native>(build_grid_hook.Original())(save_data);
++        return;
++    }
++    auto* grid_ptr_slot = reinterpret_cast<void**>(base + 0x7e3df8);
++    auto* num_cols_slot = reinterpret_cast<int*>(base + 0x7e7d7c);
++    void* const vanilla_buf = reinterpret_cast<void*>(base + 0x7e7d80);
++
++    // Ensure original builder writes 0x1f4 (?) into vanilla_buf cleanly
++    *grid_ptr_slot = vanilla_buf;
++    reinterpret_cast<Native>(build_grid_hook.Original())(save_data);
++
++    std::lock_guard lock(gate);
++    if (reload_pending.exchange(false)) ReloadLocked();
++    // Preserve selected custom characters when returning from Stage Select / Battle!
++    // Only clear a seat if the game emptied it (status == 2) or changed its char_id away from base_character_id.
++    for (int s = 0; s < 6; ++s) {
++        const int idx = seat_custom_char[s];
++        if (idx < 0 || static_cast<size_t>(idx) >= characters.size()) {
++            seat_custom_char[s] = -1;
++            continue;
++        }
++        const uintptr_t seat_addr = base + 0x7e7c70 + static_cast<size_t>(s) * 0x2c;
++        if (!JStarsTraining::Live::Writable(seat_addr, 12)) {
++            seat_custom_char[s] = -1;
++            continue;
++        }
++        int status = 0;
++        int cur_id = -1;
++        std::memcpy(&status, reinterpret_cast<const void*>(seat_addr + 4), sizeof(int));
++        std::memcpy(&cur_id, reinterpret_cast<const void*>(seat_addr + 8), sizeof(int));
++        if (status == 2 || cur_id != characters[static_cast<size_t>(idx)].base_character_id) {
++            seat_custom_char[s] = -1;
++        } else {
++            std::printf("JSTARS_CUSTOM_ROSTER preserved seat=%d custom='%s' on return to Character Select\n",
++                        s, characters[static_cast<size_t>(idx)].name.c_str());
++            std::fflush(stdout);
++        }
++    }
++    RebuildActiveOverridesLocked();
++
++    if (characters.empty()) {
++        grid_ready = false;
++        return;
++    }
++
++    int orig_cols = *num_cols_slot;
++    if (orig_cols < 0) orig_cols = 0;
++    if (orig_cols > 16) orig_cols = 16;
++
++    std::memset(grid_custom, 0xFF, sizeof(grid_custom));
++    std::memset(grid_base, 0xFF, sizeof(grid_base));
++    if (orig_cols > 0) {
++        std::memcpy(grid_custom, vanilla_buf, static_cast<size_t>(orig_cols) * 4 * sizeof(int));
++        std::memcpy(grid_base, vanilla_buf, static_cast<size_t>(orig_cols) * 4 * sizeof(int));
++    }
++
++    // Locate the first free slot immediately after '?' (0x1f4) on the last page (e.g. 07/07 rows 1..3)
++    int ins_col = orig_cols;
++    int ins_row = 0;
++    bool found_random = false;
++    for (int c = orig_cols - 1; c >= 0 && !found_random; --c) {
++        for (int r = 3; r >= 0; --r) {
++            if (grid_custom[c][r] == 0x1f4) {
++                ins_col = c;
++                ins_row = r + 1;
++                if (ins_row >= 4) {
++                    ins_col = c + 1;
++                    ins_row = 0;
++                }
++                found_random = true;
++                break;
++            }
++        }
++    }
++
++    int max_col_used = orig_cols - 1;
++    for (size_t i = 0; i < characters.size(); ++i) {
++        if (ins_col >= MaxGridCols) break;
++        grid_custom[ins_col][ins_row] = CustomCharBaseId + static_cast<int>(i);
++        grid_base[ins_col][ins_row]   = characters[i].base_character_id;
++        if (ins_col > max_col_used) max_col_used = ins_col;
++        ++ins_row;
++        if (ins_row >= 4) {
++            ins_row = 0;
++            ++ins_col;
++        }
++    }
++
++    int new_cols = max_col_used + 1;
++    if (new_cols < orig_cols) new_cols = orig_cols;
++    // Match vanilla 2-column-per-page alignment in 1P mode (when de310()+0x10 != 1)
++    using GetGameModeFn = void*(__attribute__((sysv_abi))*)();
++    void* gm = reinterpret_cast<GetGameModeFn>(base + 0xde310)();
++    if (gm && JStarsMotionProbe::Field<int>(gm, 0x10) != 1 && (new_cols & 1)) {
++        if (new_cols + 1 <= MaxGridCols) ++new_cols;
++    }
++
++    *grid_ptr_slot = grid_custom;
++    *num_cols_slot = new_cols;
++    grid_ready = true;
++    std::printf("JSTARS_CUSTOM_ROSTER grid built orig_cols=%d new_cols=%d custom_chars=%zu\n",
++                orig_cols, new_cols, characters.size());
++    std::fflush(stdout);
++}
++
++inline void __attribute__((sysv_abi)) PortraitIconLoadHook(void* panel) {
++    using Native = void(__attribute__((sysv_abi))*)(void*);
++    if (!(base && grid_ready && panel)) {
++        reinterpret_cast<Native>(portrait_icon_hook.Original())(panel);
++        return;
++    }
++    // Native pass with base ids (custom tiles get the base character's portrait as a fallback)...
++    auto* grid_ptr_slot = reinterpret_cast<void**>(base + 0x7e3df8);
++    void* prev = *grid_ptr_slot;
++    *grid_ptr_slot = grid_base;
++    reinterpret_cast<Native>(portrait_icon_hook.Original())(panel);
++    *grid_ptr_slot = prev;
++
++    // ...then put each custom tile's own portrait from the Add-on UI set on its widget (same lookup as 0x109a20:
++    // id = 0xfdf00([panel+0x78], fba70() ? [panel+0x48] : 0, row), widget = 0x1fc070(layout, [0x7e7f70 + row*4])).
++    void* ui = PanelUi(panel);
++    void* layout = ui ? *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(ui) + 0x8) : nullptr;
++    if (!layout) return;
++    using IntFn = int(__attribute__((sysv_abi))*)();
++    using GridValueFn = int(__attribute__((sysv_abi))*)(int, int, int);
++    const int page = reinterpret_cast<IntFn>(base + 0xfba70)() ? JStarsMotionProbe::Field<int>(panel, 0x48) : 0;
++    const int col = JStarsMotionProbe::Field<int>(panel, 0x78);
++    for (int row = 0; row < 4; ++row) {
++        const int v = reinterpret_cast<GridValueFn>(base + 0xfdf00)(col, page, row);
++        if (v < CustomCharBaseId) continue;
++        void* tex = CustomPortraitTexture(v - CustomCharBaseId);
++        if (!tex) continue;
++        const int widget_id = *reinterpret_cast<const int*>(base + 0x7e7f70 + static_cast<uintptr_t>(row) * 4);
++        void* widget = reinterpret_cast<FindWidgetFn>(base + 0x1fc070)(layout, widget_id);
++        if (widget) reinterpret_cast<SetWidgetTexFn>(base + 0x200880)(widget, tex);
++    }
++}
++
++// 0x110ca0: per-seat selected-fighter portraits on Character Select (6 seats, two widgets per seat).
++// After the native pass, put custom fighters' portraits from the Add-on UI set on those widgets.
++// Widget = 0x1fc260(layout, [0x7e8500 + seat*4], [0x7e8518] / [0x7e851c]); state/id at scene+0x5c/+0x60 and
++// scene+0x2bc/+0x2c0 (+seat*0x2c). Confirmed custom seats hold the base id, hovered custom tiles hold 1000+idx.
++inline void __attribute__((sysv_abi)) SeatPortraitHook(void* scene) {
++    using Native = void(__attribute__((sysv_abi))*)(void*);
++    reinterpret_cast<Native>(seat_portrait_hook.Original())(scene);
++    if (!base || !scene || characters.empty()) return;
++    void* ui = PanelUi(scene);
++    void* layout = ui ? *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(ui) + 0x8) : nullptr;
++    if (!layout) return;
++    using SubWidgetFn = void*(__attribute__((sysv_abi))*)(void*, int, int);
++    for (int s = 0; s < 6; ++s) {
++        const struct { uintptr_t state; uintptr_t id; uintptr_t sub_rva; } parts[] = {
++            {0x5c, 0x60, 0x7e8518},
++            {0x2bc, 0x2c0, 0x7e851c},
++        };
++        for (const auto& part : parts) {
++            const uintptr_t off = static_cast<uintptr_t>(s) * 0x2c;
++            const int state = JStarsMotionProbe::Field<int>(scene, part.state + off);
++            if (state == 1 || state == 2) continue; // random / empty
++            const int v = JStarsMotionProbe::Field<int>(scene, part.id + off);
++            int idx = -1;
++            {
++                std::lock_guard lock(gate);
++                if (v >= CustomCharBaseId) {
++                    idx = v - CustomCharBaseId;
++                } else if (seat_custom_char[s] >= 0 && static_cast<size_t>(seat_custom_char[s]) < characters.size() &&
++                           characters[static_cast<size_t>(seat_custom_char[s])].base_character_id == v) {
++                    idx = seat_custom_char[s];
++                }
++            }
++            if (idx < 0) continue;
++            void* tex = CustomPortraitTexture(idx);
++            if (!tex) continue;
++            const int id = *reinterpret_cast<const int*>(base + 0x7e8500 + static_cast<uintptr_t>(s) * 4);
++            const int sub = *reinterpret_cast<const int*>(base + part.sub_rva);
++            void* widget = reinterpret_cast<SubWidgetFn>(base + 0x1fc260)(layout, id, sub);
++            if (widget) reinterpret_cast<SetWidgetTexFn>(base + 0x200880)(widget, tex);
++        }
++    }
++}
++
++inline void __attribute__((sysv_abi)) SeriesLogoLoadHook(void* panel) {
++    using Native = void(__attribute__((sysv_abi))*)(void*);
++    if (base && grid_ready) {
++        auto* grid_ptr_slot = reinterpret_cast<void**>(base + 0x7e3df8);
++        void* prev = *grid_ptr_slot;
++        *grid_ptr_slot = grid_base;
++        reinterpret_cast<Native>(series_logo_hook.Original())(panel);
++        *grid_ptr_slot = prev;
++        return;
++    }
++    reinterpret_cast<Native>(series_logo_hook.Original())(panel);
++}
++
++inline const char16_t* __attribute__((sysv_abi)) GetCharacterNameHook(void* table, int char_id) {
++    using Native = const char16_t*(__attribute__((sysv_abi))*)(void*, int);
++    if (char_id >= CustomCharBaseId) {
++        std::lock_guard lock(gate);
++        const size_t idx = static_cast<size_t>(char_id - CustomCharBaseId);
++        if (idx < characters.size()) {
++            return characters[idx].name_u16.c_str();
++        }
++    }
++    return reinterpret_cast<Native>(chara_name_hook.Original())(table, char_id);
++}
++
++inline int __attribute__((sysv_abi)) ConfirmGridSlotHook(void* scene, int seat, int slot_in_page, int flag) {
++    using Native = int(__attribute__((sysv_abi))*)(void*, int, int, int);
++    const int ok = reinterpret_cast<Native>(confirm_slot_hook.Original())(scene, seat, slot_in_page, flag);
++    if (!ok || !base) return ok;
++
++    std::lock_guard lock(gate);
++    bool changed = false;
++    for (int s = 0; s < 6; ++s) {
++        const uintptr_t char_addr = base + 0x7e7c70 + static_cast<size_t>(s) * 0x2c + 8;
++        if (!JStarsTraining::Live::Writable(char_addr, sizeof(int))) continue;
++        int id = 0;
++        std::memcpy(&id, reinterpret_cast<const void*>(char_addr), sizeof(int));
++        if (id >= CustomCharBaseId) {
++            const size_t idx = static_cast<size_t>(id - CustomCharBaseId);
++            if (idx < characters.size()) {
++                seat_custom_char[s] = static_cast<int>(idx);
++                const int base_id = characters[idx].base_character_id;
++                std::memcpy(reinterpret_cast<void*>(char_addr), &base_id, sizeof(int));
++                std::printf("JSTARS_CUSTOM_ROSTER grid_confirm seat=%d custom='%s' -> base_id=%d\n",
++                            s, characters[idx].name.c_str(), base_id);
++                std::fflush(stdout);
++                changed = true;
++            }
++        } else if (s == seat && seat_custom_char[s] != -1) {
++            seat_custom_char[s] = -1;
++            std::printf("JSTARS_CUSTOM_ROSTER grid_confirm seat=%d vanilla id=%d\n", s, id);
++            std::fflush(stdout);
++            changed = true;
++        }
++    }
++    if (changed) {
++        RebuildActiveOverridesLocked();
++    }
++    return ok;
++}
++
++// ---------------------------------------------------------------------------
++// Per-Seat Independent Battle Character Loading (0x97a40, 0x287730, 0xbae20)
++// Allows Vanilla Goku vs. Cyber Blue Goku vs. other custom Gokus in the SAME match!
++// ---------------------------------------------------------------------------
++
++inline void __attribute__((sysv_abi)) LoadSeatHook(void* mgr, int seat, const uint64_t* key_ptr) {
++    using Native = void(__attribute__((sysv_abi))*)(void*, int, const uint64_t*);
++    if (!loaded || !key_ptr || seat < 0 || seat >= 6) {
++        reinterpret_cast<Native>(load_seat_hook.Original())(mgr, seat, key_ptr);
++        return;
++    }
++
++    int custom_idx = -1;
++    const int16_t requested_char_id = static_cast<int16_t>(*key_ptr & 0xFFFFu);
++    {
++        std::lock_guard lock(gate);
++        const int candidate = seat_custom_char[seat];
++        if (candidate >= 0 && static_cast<size_t>(candidate) < characters.size() &&
++            characters[static_cast<size_t>(candidate)].base_character_id == requested_char_id) {
++            custom_idx = candidate;
++        }
++    }
++
++    if (custom_idx >= 0) {
++        // Put unique non-zero tag (custom_idx + 1) in bits 16..31 of key so CharacterModelLoader (0x28cdb0)
++        // and BattleCharacterLoader (0x28ac00) allocate a completely separate slot & VRAM buffer from vanilla,
++        // while still formatting filenames using only low 16 bits (movsx word)!
++        const uint64_t tagged_key = (*key_ptr & 0xFFFFFFFF0000FFFFull) |
++                                    (static_cast<uint64_t>(static_cast<uint16_t>(characters[static_cast<size_t>(custom_idx)].tag)) << 16);
++        std::printf("JSTARS_CUSTOM_ROSTER load_seat seat=%d custom='%s' base_id=%d tag=%d\n",
++                    seat, characters[static_cast<size_t>(custom_idx)].name.c_str(),
++                    static_cast<int>(requested_char_id), characters[static_cast<size_t>(custom_idx)].tag);
++        std::fflush(stdout);
++        const int prev_tl = tl_loading_custom_char;
++        tl_loading_custom_char = custom_idx;
++        reinterpret_cast<Native>(load_seat_hook.Original())(mgr, seat, &tagged_key);
++        tl_loading_custom_char = prev_tl;
++        return;
++    }
++
++    reinterpret_cast<Native>(load_seat_hook.Original())(mgr, seat, key_ptr);
++}
++
++inline void __attribute__((sysv_abi)) SetFilePathHook(void* file_obj, const char* path) {
++    using Native = void(__attribute__((sysv_abi))*)(void*, const char*);
++    if (tl_loading_custom_char >= 0 && path && path[0]) {
++        std::string redirected;
++        {
++            std::lock_guard lock(gate);
++            const size_t idx = static_cast<size_t>(tl_loading_custom_char);
++            if (idx < characters.size()) {
++                const std::string norm = NormalizeRel(path);
++                if (characters[idx].files.find(norm) != characters[idx].files.end()) {
++                    redirected = "custom_char/" + std::to_string(characters[idx].tag) + "/" + norm;
++                }
++            }
++        }
++        if (!redirected.empty()) {
++            std::printf("JSTARS_CUSTOM_ROSTER seat_file '%s' -> '%s'\n", path, redirected.c_str());
++            std::fflush(stdout);
++            reinterpret_cast<Native>(set_file_path_hook.Original())(file_obj, redirected.c_str());
++            return;
++        }
++    }
++    reinterpret_cast<Native>(set_file_path_hook.Original())(file_obj, path);
++}
++
++inline void __attribute__((sysv_abi)) BattleHudNamesHook(void* hud, void* param) {
++    using Native = void(__attribute__((sysv_abi))*)(void*, void*);
++    reinterpret_cast<Native>(battle_hud_names_hook.Original())(hud, param);
++    if (!loaded || !base || !hud) return;
++
++    using GetBattleCfgFn = void*(__attribute__((sysv_abi))*)();
++    using SetTextFn = void(__attribute__((sysv_abi))*)(void*, const char16_t*);
++    void* battle_cfg = reinterpret_cast<GetBattleCfgFn>(base + 0x17220)();
++    if (!battle_cfg) return;
++
++    std::lock_guard lock(gate);
++    for (int s = 0; s < 6; ++s) {
++        const int idx = seat_custom_char[s];
++        if (idx < 0 || static_cast<size_t>(idx) >= characters.size()) continue;
++        const uint16_t cid = JStarsMotionProbe::Field<uint16_t>(battle_cfg, 0x60 + static_cast<size_t>(s) * 0x94);
++        if (static_cast<int>(cid) == characters[static_cast<size_t>(idx)].base_character_id) {
++            void* widget = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(hud) + 0x50 + static_cast<size_t>(s) * 0x90);
++            reinterpret_cast<SetTextFn>(base + 0x205790)(widget, characters[static_cast<size_t>(idx)].name_u16.c_str());
++        }
++    }
++}
++
++// ---------------------------------------------------------------------------
++// Native Stage Select Carousel Integration (< Yoshiwara Paradise > -> < Crimson Namek >!)
++// ---------------------------------------------------------------------------
++
++inline std::vector<int> BuildExtendedStageListLocked(int vanilla_count) {
++    static constexpr int kVanillaStages[13] = {11, 5, 10, 6, 3, 4, 0, 1, 7, 9, 8, 2, 12};
++    const int n = (vanilla_count >= 1 && vanilla_count <= 13) ? vanilla_count : 13;
++    std::vector<int> list;
++    list.reserve(static_cast<size_t>(n) + maps.size());
++    for (int i = 0; i < n; ++i) list.push_back(kVanillaStages[i]);
++    for (size_t i = 0; i < maps.size(); ++i) list.push_back(CustomMapBaseId + static_cast<int>(i));
++    return list;
++}
++
++inline const char16_t* ResolveStageNameU16Locked(int stage_id) {
++    if (stage_id >= CustomMapBaseId) {
++        const size_t idx = static_cast<size_t>(stage_id - CustomMapBaseId);
++        if (idx < maps.size()) return maps[idx].name_u16.c_str();
++    }
++    using GetTableFn = void*(__attribute__((sysv_abi))*)();
++    using GetStageStrFn = const char16_t*(__attribute__((sysv_abi))*)(void*, int);
++    void* tbl = reinterpret_cast<GetTableFn>(base + 0x204200)();
++    return reinterpret_cast<GetStageStrFn>(base + 0x204320)(tbl, stage_id);
++}
++
++inline void ApplyStageTextWidgetsLocked(void* panel, int cur_id, int prev_id) {
++    using GetUiFn = void*(__attribute__((sysv_abi))*)(void*);
++    using GetTextBoxFn = void*(__attribute__((sysv_abi))*)(void*, int);
++    using SetTextFn = void(__attribute__((sysv_abi))*)(void*, const char16_t*);
++    void* ui = (*reinterpret_cast<GetUiFn*>(*reinterpret_cast<uintptr_t*>(panel) + 0xa8))(panel);
++    if (!ui) return;
++    void* tb1 = reinterpret_cast<GetTextBoxFn>(base + 0x1fa950)(ui, 1);
++    void* tb0 = reinterpret_cast<GetTextBoxFn>(base + 0x1fa950)(ui, 0);
++    if (tb1) reinterpret_cast<SetTextFn>(base + 0x205790)(tb1, ResolveStageNameU16Locked(cur_id));
++    if (tb0) reinterpret_cast<SetTextFn>(base + 0x205790)(tb0, ResolveStageNameU16Locked(prev_id));
++}
++
++inline void __attribute__((sysv_abi)) StageSelectDispatchHook(void* panel, int* msg) {
++    using Native = void(__attribute__((sysv_abi))*)(void*, int*);
++    if (!loaded || !panel || !msg || maps.empty()) {
++        reinterpret_cast<Native>(stage_dispatch_hook.Original())(panel, msg);
++        return;
++    }
++
++    const int cmd = msg[0];
++    auto* cur_field  = reinterpret_cast<int*>(reinterpret_cast<uintptr_t>(panel) + 0x60);
++    auto* prev_field = reinterpret_cast<int*>(reinterpret_cast<uintptr_t>(panel) + 0x68);
++    const int vanilla_count = JStarsMotionProbe::Field<int>(panel, 0x5c);
++
++    if (cmd == 6 || cmd == 7) { // 6 = Left, 7 = Right
++        int old_id = *cur_field;
++        int new_id = old_id;
++        {
++            std::lock_guard lock(gate);
++            auto list = BuildExtendedStageListLocked(vanilla_count);
++            int pos = 0;
++            for (size_t i = 0; i < list.size(); ++i) {
++                if (list[i] == old_id) { pos = static_cast<int>(i); break; }
++            }
++            const int total = static_cast<int>(list.size());
++            const int next_pos = (cmd == 7) ? ((pos + 1) % total) : ((pos - 1 + total) % total);
++            new_id = list[static_cast<size_t>(next_pos)];
++            selected_map_index = (new_id >= CustomMapBaseId) ? (new_id - CustomMapBaseId) : -1;
++            active_map_index = selected_map_index;
++            RebuildActiveOverridesLocked();
++            if (selected_map_index >= 0) {
++                std::printf("JSTARS_CUSTOM_ROSTER stage_carousel custom='%s' (base=%d)\n",
++                            maps[static_cast<size_t>(selected_map_index)].name.c_str(),
++                            maps[static_cast<size_t>(selected_map_index)].base_map_id);
++                std::fflush(stdout);
++            }
++        }
++        // Let native handler trigger the exact Left/Right arrow flash & slide animation safely
++        if (old_id >= CustomMapBaseId) *cur_field = 0;
++        reinterpret_cast<Native>(stage_dispatch_hook.Original())(panel, msg);
++        *prev_field = old_id;
++        *cur_field = new_id;
++        return;
++    }
++
++    if (cmd == 9) { // Get selected stage
++        reinterpret_cast<Native>(stage_dispatch_hook.Original())(panel, msg);
++        std::lock_guard lock(gate);
++        if (msg[1] >= CustomMapBaseId) {
++            const size_t idx = static_cast<size_t>(msg[1] - CustomMapBaseId);
++            if (idx < maps.size()) {
++                selected_map_index = static_cast<int>(idx);
++                active_map_index = selected_map_index;
++                RebuildActiveOverridesLocked();
++                msg[1] = maps[idx].base_map_id;
++                return;
++            }
++        }
++        // Vanilla stage selected -> clear custom map override
++        selected_map_index = -1;
++        active_map_index = -1;
++        RebuildActiveOverridesLocked();
++        return;
++    }
++
++    reinterpret_cast<Native>(stage_dispatch_hook.Original())(panel, msg);
++}
++
++// After the native thumbnail routine drew the base map's preview, swap in the add-on's own merged textures
++// (512_256_map_ico_1NN.png / _rgb8_512_256_map_ico_tx_1NN.png) from the Stage Select pack when present.
++inline void ApplyCustomStageThumb(void* panel, int map_idx) {
++    int tex_id = -1;
++    {
++        std::lock_guard lock(gate);
++        if (map_idx < 0 || static_cast<size_t>(map_idx) >= maps.size()) return;
++        tex_id = CustomMapTextureBase + maps[static_cast<size_t>(map_idx)].ui_slot;
++    }
++    void* ui = PanelUi(panel);
++    if (!ui) return;
++    void* pack = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(ui) + 0x18);
++    void* layout = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(ui) + 0x8);
++    if (!pack || !layout) return;
++    const struct { uintptr_t widget_id_rva; const char* fmt; } parts[] = {
++        {0x7ed730, "512_256_map_ico_%03d.png"},
++        {0x7ed734, "_rgb8_512_256_map_ico_tx_%03d.png"},
++    };
++    for (const auto& part : parts) {
++        const int widget_id = *reinterpret_cast<const int*>(base + part.widget_id_rva);
++        void* widget = reinterpret_cast<FindWidgetFn>(base + 0x1fc070)(layout, widget_id);
++        if (!widget) continue;
++        char name[64];
++        std::snprintf(name, sizeof(name), part.fmt, tex_id);
++        void* tex = FindUiTexture(CustomUiSet(), name);
++        if (tex) reinterpret_cast<SetWidgetTexFn>(base + 0x200880)(widget, tex);
++        static int logged_found[2] = {-1, -1};
++        const int part_idx = (&part == &parts[0]) ? 0 : 1;
++        if (logged_found[part_idx] != (tex ? 1 : 0)) {
++            logged_found[part_idx] = tex ? 1 : 0;
++            std::printf("JSTARS_CUSTOM_ROSTER stage_thumb '%s' found=%d\n", name, tex ? 1 : 0);
++            std::fflush(stdout);
++        }
++    }
++}
++
++inline void __attribute__((sysv_abi)) StageSelectThumbHook(void* panel) {
++    using Native = void(__attribute__((sysv_abi))*)(void*);
++    if (loaded && panel) {
++        auto* cur_field = reinterpret_cast<int*>(reinterpret_cast<uintptr_t>(panel) + 0x60);
++        const int cur_id = *cur_field;
++        if (cur_id >= CustomMapBaseId) {
++            int base_id = 0;
++            {
++                std::lock_guard lock(gate);
++                const size_t idx = static_cast<size_t>(cur_id - CustomMapBaseId);
++                if (idx < maps.size()) base_id = maps[idx].base_map_id;
++            }
++            *cur_field = base_id;
++            reinterpret_cast<Native>(stage_thumb_hook.Original())(panel);
++            *cur_field = cur_id;
++            ApplyCustomStageThumb(panel, cur_id - CustomMapBaseId);
++            return;
++        }
++    }
++    reinterpret_cast<Native>(stage_thumb_hook.Original())(panel);
++}
++
++inline void __attribute__((sysv_abi)) StageLabelStaticHook(void* panel) {
++    using Native = void(__attribute__((sysv_abi))*)(void*);
++    if (loaded && panel) {
++        auto* cur_field = reinterpret_cast<int*>(reinterpret_cast<uintptr_t>(panel) + 0x60);
++        const int cur_id = *cur_field;
++        if (cur_id >= CustomMapBaseId) {
++            int base_id = 0;
++            {
++                std::lock_guard lock(gate);
++                const size_t idx = static_cast<size_t>(cur_id - CustomMapBaseId);
++                if (idx < maps.size()) base_id = maps[idx].base_map_id;
++            }
++            *cur_field = base_id;
++            reinterpret_cast<Native>(stage_label_static_hook.Original())(panel);
++            *cur_field = cur_id;
++            std::lock_guard lock(gate);
++            ApplyStageTextWidgetsLocked(panel, cur_id, cur_id);
++            return;
++        }
++    }
++    reinterpret_cast<Native>(stage_label_static_hook.Original())(panel);
++}
++
++inline void __attribute__((sysv_abi)) StageLabelSlideHook(void* panel) {
++    using Native = void(__attribute__((sysv_abi))*)(void*);
++    if (loaded && panel) {
++        const int cur_id  = JStarsMotionProbe::Field<int>(panel, 0x60);
++        const int prev_id = JStarsMotionProbe::Field<int>(panel, 0x68);
++        if (cur_id >= CustomMapBaseId || prev_id >= CustomMapBaseId) {
++            std::lock_guard lock(gate);
++            ApplyStageTextWidgetsLocked(panel, cur_id, prev_id);
++            return;
++        }
++    }
++    reinterpret_cast<Native>(stage_label_slide_hook.Original())(panel);
++}
++
++// ---------------------------------------------------------------------------
++// Supporting Observers & Dynamic CriFsBinder Redirection
++// ---------------------------------------------------------------------------
++
++inline bool IsCharacterSelectOpen() {
++    const int64_t t = last_css_tick_ms.load(std::memory_order_relaxed);
++    return t > 0 && (NowMs() - t) < 300;
++}
++
++inline bool IsStageSelectOpen() {
++    const int64_t t = last_stage_tick_ms.load(std::memory_order_relaxed);
++    const int st = stage_panel_state.load(std::memory_order_relaxed);
++    return t > 0 && (NowMs() - t) < 400 && (st >= 1 && st <= 3);
++}
++
++inline void ObservePad(int player, uint32_t buttons) {
++    if (!loaded || player < 0 || player > 1) return;
++    prev_pad[player] = buttons;
++}
++
++inline void ObserveStagePreview(void* panel) {
++    if (!loaded || !panel) return;
++    const int st = JStarsMotionProbe::Field<int>(panel, 0x48);
++    const int mp = JStarsMotionProbe::Field<int>(panel, 0x4c);
++    stage_panel_state.store(st, std::memory_order_relaxed);
++    stage_preview_map.store(mp, std::memory_order_relaxed);
++    if (st >= 1 && st <= 3) {
++        last_stage_tick_ms.store(NowMs(), std::memory_order_relaxed);
++    }
++}
++
++inline void BeforeConfirmStage(void* menu) {
++    if (!loaded || !menu) return;
++    std::lock_guard lock(gate);
++    const int row = JStarsMotionProbe::Field<int>(menu, 0x88);
++    const auto* navigation = JStarsMotionProbe::Field<const unsigned char*>(menu, 0x80);
++    const int item = row >= 0 && row < 100 && navigation ? navigation[row * 5 + 4] : -1;
++    if (item != 0 && item != 3) return;
++    if (active_map_index >= 0 && static_cast<size_t>(active_map_index) < maps.size()) {
++        const int base_id = maps[static_cast<size_t>(active_map_index)].base_map_id;
++        auto* map_field = reinterpret_cast<int*>(reinterpret_cast<uintptr_t>(menu) + 0xa8);
++        *map_field = base_id;
++        std::printf("JSTARS_CUSTOM_ROSTER confirm_stage custom='%s' -> base_map=%d\n",
++                    maps[static_cast<size_t>(active_map_index)].name.c_str(), base_id);
++        std::fflush(stdout);
++    }
++    RebuildActiveOverridesLocked();
++}
++
++inline void BeforeMapLoad(const void* request) {
++    if (!loaded) return;
++    std::lock_guard lock(gate);
++    RebuildActiveOverridesLocked();
++    if (active_map_index >= 0 && static_cast<size_t>(active_map_index) < maps.size()) {
++        const auto& m = maps[static_cast<size_t>(active_map_index)];
++        std::printf("JSTARS_CUSTOM_ROSTER map_load active_custom_map='%s' overrides=%zu\n",
++                    m.name.c_str(), active_overrides.size());
++        std::fflush(stdout);
++        SetViewDistance(m.view_distance);
++        active_look.store(m.look.set ? &m.look : nullptr, std::memory_order_release);
++    } else {
++        SetViewDistance(5000.f);
++        active_look.store(nullptr, std::memory_order_release);
++    }
++}
++
++inline void Draw(void*, float) {
++    // Selection is now 100% native inside the Character Select grid (page 07/07+)
++    // and the Stage Select < Stage Name > carousel — no extra overlay text needed!
++}
++
++inline void ObserveCharaSelect(void* scene) {
++    if (scene && JStarsMotionProbe::Field<int>(scene, 0x70) == 3) {
++        last_css_tick_ms.store(NowMs(), std::memory_order_relaxed);
++    }
++    // Keep seat_custom_char synced if the player cancels/clears a seat (status == 2) or switches it to another fighter
++    if (base && !characters.empty()) {
++        std::lock_guard lock(gate);
++        for (int s = 0; s < 6; ++s) {
++            const int idx = seat_custom_char[s];
++            if (idx < 0 || static_cast<size_t>(idx) >= characters.size()) continue;
++            const uintptr_t seat_addr = base + 0x7e7c70 + static_cast<size_t>(s) * 0x2c;
++            if (!JStarsTraining::Live::Writable(seat_addr, 12)) continue;
++            int status = 0;
++            int cur_id = -1;
++            std::memcpy(&status, reinterpret_cast<const void*>(seat_addr + 4), sizeof(int));
++            std::memcpy(&cur_id, reinterpret_cast<const void*>(seat_addr + 8), sizeof(int));
++            if (status == 2 || (cur_id >= 0 && cur_id < CustomCharBaseId &&
++                                cur_id != characters[static_cast<size_t>(idx)].base_character_id)) {
++                seat_custom_char[s] = -1;
++            }
++        }
++    }
++}
++
++inline void __attribute__((sysv_abi)) FallbackConfirmStage(void* menu) {
++    using Native = void(__attribute__((sysv_abi))*)(void*);
++    BeforeConfirmStage(menu);
++    reinterpret_cast<Native>(fallback_confirm_hook.Original())(menu);
++}
++
++inline void __attribute__((sysv_abi)) FallbackRender(void* context, void* batch, float depth) {
++    using Native = void(__attribute__((sysv_abi))*)(void*, void*, float);
++    reinterpret_cast<Native>(fallback_render_hook.Original())(context, batch, depth);
++    Draw(context, depth);
++}
++
++inline bool IsCpkLookupPath(const char* path) {
++    if (!path || !path[0]) return false;
++    // Loose files bound/queried after CPK fallback carry "/app0/", "/hostapp/", or "data/PS4/".
++    // Only mask CPK-relative queries so bound loose files return their real size!
++    std::string low;
++    low.reserve(32);
++    for (size_t i = 0; path[i] && i < 32; ++i) {
++        char c = path[i];
++        if (c == '\\') c = '/';
++        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
++        low.push_back(c);
++    }
++    if (low.starts_with("/app0/") || low.starts_with("app0/") ||
++        low.starts_with("/hostapp/") || low.starts_with("hostapp/") ||
++        low.starts_with("/data/ps4/") || low.starts_with("data/ps4/")) {
++        return false;
++    }
++    return true;
++}
++
++// Intercepts criFsBinder_FindInternal (0x487810)
++inline int __attribute__((sysv_abi)) BinderFindInternal(
++    void* binder, const char* path, int mode, void* info, void* out_extra, int* out_found) {
++    if (observe_file && path) observe_file(path);
++    using Native = int(__attribute__((sysv_abi))*)(void*, const char*, int, void*, void*, int*);
++    if (binder && IsCpkLookupPath(path) && HasActiveOverride(path)) {
++        if (out_found) *out_found = 0;
++        std::printf("JSTARS_CUSTOM_ROSTER mask_cpk_find path='%s'\n", path);
++        std::fflush(stdout);
++        return 0;
++    }
++    return reinterpret_cast<Native>(binder_find_hook.Original())(binder, path, mode, info, out_extra, out_found);
++}
++
++// Intercepts criFsBinder_GetFileSize (0x487e50)
++inline int __attribute__((sysv_abi)) BinderGetFileSize(
++    void* binder, const char* path, int64_t* out_size) {
++    using Native = int(__attribute__((sysv_abi))*)(void*, const char*, int64_t*);
++    if (binder && IsCpkLookupPath(path) && HasActiveOverride(path)) {
++        if (out_size) *out_size = -1;
++        std::printf("JSTARS_CUSTOM_ROSTER mask_cpk_size path='%s'\n", path);
++        std::fflush(stdout);
++        return 0;
++    }
++    return reinterpret_cast<Native>(binder_size_hook.Original())(binder, path, out_size);
++}
++
++inline void __attribute__((sysv_abi)) CharaSelectUpdate(void* scene) {
++    using Native = void(__attribute__((sysv_abi))*)(void*);
++    reinterpret_cast<Native>(css_hook.Original())(scene);
++    ObserveCharaSelect(scene);
++}
++
++inline void Prepare(uintptr_t address, size_t size, bool destroyed_stages_active, bool training_active) {
++    // Online play needs the unmodified game: nothing of the add-on system is installed there.
++    if (JStarsNetworkInput::connection_online) return;
++    base = address;
++    JStarsStageTrace::base = address;
++
++    const auto add = [&](auto& hook, size_t rva, const char* prefix, uintptr_t callback) {
++        if (hook.Size()) return;
++        auto patch = hook.Prepare(base, size, rva, JStarsMods::Hex(prefix), callback);
++        patch.owner = "custom-roster";
++        JStarsMods::plan.patches.push_back(std::move(patch));
++    };
++
++    // Always expand Geometry (_i.pak IORAM), VRAM (_v.pak), Main (_m.pak), Battle slot blocks, and SpDynamicPacket memory limits!
++    // Works for ALL high-poly replacement mods AND Add-on Characters/Maps without modifying eboot.bin on disk.
++    add(subheap_init_hook, 0x2a7fc0, "554889e553504189c989d14889fb",
++        reinterpret_cast<uintptr_t>(&SubHeapInitHook));
++    add(dynamic_packet_init_hook, 0x4386d0, "554889e54157415641554154534883ec384989f6",
++        reinterpret_cast<uintptr_t>(&DynamicPacketInitHook));
++    add(alloc_slot_block_hook, 0x293e70, "554889e541574156415541545350448945d4",
++        reinterpret_cast<uintptr_t>(&AllocSlotBlockHook));
++
++    add(post_effect_hook, 0x255c30, "554889e54157415641554154534881ecf8000000", reinterpret_cast<uintptr_t>(&PostEffectHook));
++
++    // Model packs address their data file with 29-bit offsets (512 MB). The unused fourth address kind now means "data file, 16-byte steps" (8 GB).
++    JStarsMods::plan.patches.push_back({"custom-roster", 0x338c0e, JStarsMods::Hex("7706"), JStarsMods::Hex("7742")});
++    JStarsMods::plan.patches.push_back({"custom-roster", 0x338c52, JStarsMods::Hex("66666666662e0f1f840000000000"), JStarsMods::Hex("89c848c1e00448034210c3909090")});
++    // The stage's collision grid has 32 spare groups of 16 shapes and no overflow check: detailed collision wrote past its end. 8,192 spare groups (+3.7 MB).
++    JStarsMods::plan.patches.push_back({"custom-roster", 0x90d6a, JStarsMods::Hex("41b920000000"), JStarsMods::Hex("41b900200000")});
++    // The per-stage grid is created with no spare groups at all: give it 1,024.
++    JStarsMods::plan.patches.push_back({"custom-roster", 0x26fe90, JStarsMods::Hex("8b8b88000000"), JStarsMods::Hex("b90004000090")});
++    JStarsMods::plan.patches.push_back({"custom-roster", 0x26fec4, JStarsMods::Hex("448b8b88000000"), JStarsMods::Hex("41b90004000090")});
++    {
++        std::vector<unsigned char> jump{0xff, 0x25, 0, 0, 0, 0};
++        const auto target = reinterpret_cast<uintptr_t>(&GridCellForInsert);
++        for (int i = 0; i < 8; ++i) jump.push_back(static_cast<unsigned char>(target >> (8 * i)));
++        JStarsMods::plan.patches.push_back({"custom-roster", 0x3e3e80, JStarsMods::Hex("554889e54156534889f34989fe8b"), jump});
++    }
++
++    if (!loaded && !live_updates) return;
++
++    // Dynamic CriFsBinder redirects + Character Select observer
++    add(binder_find_hook, 0x487810, "554889e54157415641554154534881eca8020000",
++        reinterpret_cast<uintptr_t>(&BinderFindInternal));
++    add(binder_size_hook, 0x487e50, "554889e5415741564154534881e4e0ffffff",
++        reinterpret_cast<uintptr_t>(&BinderGetFileSize));
++    // The colour palette menu owns this entry point when it is on.
++    if (JStarsColorPaletteUi::input_hook.Size())
++        JStarsColorPaletteUi::observe_character_select = &ObserveCharaSelect;
++    else
++        add(css_hook, 0x106310, "554889e54157415653504989fe418b4670",
++            reinterpret_cast<uintptr_t>(&CharaSelectUpdate));
++
++    // Native Character Select grid slots (page 07/07 empty slots & 08/08+) + white name bubble
++    if (!characters.empty() || live_updates) {
++        add(build_grid_hook, 0xfc620, "554889e5415741564154534989fc",
++            reinterpret_cast<uintptr_t>(&BuildCharacterGridHook));
++        add(confirm_slot_hook, 0xfd620, "554889e54157415641554154534883ec38",
++            reinterpret_cast<uintptr_t>(&ConfirmGridSlotHook));
++        add(portrait_icon_hook, 0x109a20, "554889e54157415641554154534881ec98000000",
++            reinterpret_cast<uintptr_t>(&PortraitIconLoadHook));
++        add(series_logo_hook, 0x109bc0, "554889e54157415641554154534881ec88000000",
++            reinterpret_cast<uintptr_t>(&SeriesLogoLoadHook));
++        add(seat_portrait_hook, 0x110ca0, "554889e54157415641554154534881eca8000000",
++            reinterpret_cast<uintptr_t>(&SeatPortraitHook));
++        add(chara_name_hook, 0x2042d0, "554889e541565389f34989fe41837e0800",
++            reinterpret_cast<uintptr_t>(&GetCharacterNameHook));
++        add(load_seat_hook, 0x97a40, "554889e541574156415541545350",
++            reinterpret_cast<uintptr_t>(&LoadSeatHook));
++        add(set_file_path_hook, 0x287730, "554889e54157415653504989f64889fb",
++            reinterpret_cast<uintptr_t>(&SetFilePathHook));
++        // The clone test build puts its own markers on this entry point.
++        if (!JStarsNarutoClone::development_enabled)
++            add(battle_hud_names_hook, 0xbae20, "554889e54157415641554154534883ec18",
++                reinterpret_cast<uintptr_t>(&BattleHudNamesHook));
++    }
++
++    // Native Stage Select < Stage Name > carousel integration
++    if (!maps.empty()) {
++        add(stage_dispatch_hook, 0x195e10, "554889e54156534989f64889fb418b4608",
++            reinterpret_cast<uintptr_t>(&StageSelectDispatchHook));
++        add(stage_thumb_hook, 0x195900, "554889e54157415641554154534881ec88000000",
++            reinterpret_cast<uintptr_t>(&StageSelectThumbHook));
++        add(stage_label_static_hook, 0x195050, "554889e54157415653504889fb488b03",
++            reinterpret_cast<uintptr_t>(&StageLabelStaticHook));
++        add(stage_label_slide_hook, 0x195230, "554889e54157415653504889fb488b03",
++            reinterpret_cast<uintptr_t>(&StageLabelSlideHook));
++    }
++
++    // StagePreview + MapLoad + ConfirmStage observers
++    if (destroyed_stages_active) {
++        JStarsDestroyedStage::custom_roster_before_confirm = &BeforeConfirmStage;
++        JStarsDestroyedStage::custom_roster_preview = &ObserveStagePreview;
++        JStarsDestroyedStage::custom_roster_map_load = &BeforeMapLoad;
++        JStarsDestroyedStage::custom_roster_draw = &Draw;
++    } else {
++        JStarsStageTrace::observe_stage_preview = &ObserveStagePreview;
++        JStarsStageTrace::observe_map_load = &BeforeMapLoad;
++        add(JStarsStageTrace::stage_preview, 0x1dc330, "554889e54157415641554154534881ec88000000",
++            reinterpret_cast<uintptr_t>(&JStarsStageTrace::StagePreview));
++        add(JStarsStageTrace::map_load, 0x295110, "554889e54157415641554154534881ec281c0000",
++            reinterpret_cast<uintptr_t>(&JStarsStageTrace::MapLoad));
++        add(fallback_confirm_hook, 0x190a00, "554889e5415741564154534989fe",
++            reinterpret_cast<uintptr_t>(&FallbackConfirmStage));
++        if (training_active && JStarsTraining::Live::render_hook.Size()) {
++            JStarsTraining::Live::observe_ui_draw = &Draw;
++        } else {
++            add(fallback_render_hook, 0x1fbbc0, "554889e54157415641554154534883ec48",
++                reinterpret_cast<uintptr_t>(&FallbackRender));
++        }
++    }
++}
++
++} // namespace JStarsCustomRoster
+--- /dev/null
++++ b/project/runtime/windows_port/custom_roster_fs.hpp
+@@ -0,0 +1,73 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++#include "custom_roster.hpp"
++#include "core/file_sys/backends/host_fs.h"
++#include <fstream>
++
++namespace Core::FileSys {
++
++class CustomRosterFsBackend final : public IBackend {
++public:
++    bool Exists(std::string_view rel_path) override {
++        return JStarsCustomRoster::ResolveDynamicHostPath(rel_path).has_value();
++    }
++
++    bool IsDirectory(std::string_view) override {
++        return false;
++    }
++
++    bool Stat(std::string_view rel_path, FileStat& out) override {
++        const auto host = JStarsCustomRoster::ResolveDynamicHostPath(rel_path);
++        if (!host) return false;
++        HostFile file(*host, Common::FS::FileAccessMode::Read, true);
++        if (!file.IsOpen()) return false;
++        file.Stat(out);
++        return true;
++    }
++
++    std::unique_ptr<IFile> Open(std::string_view rel_path,
++                                Common::FS::FileAccessMode mode) override {
++        if (mode != Common::FS::FileAccessMode::Read) return nullptr;
++        const auto host = JStarsCustomRoster::ResolveDynamicHostPath(rel_path);
++        if (!host) return nullptr;
++        auto file = std::make_unique<HostFile>(*host, Common::FS::FileAccessMode::Read, true);
++        if (file->IsOpen()) {
++            std::printf("JSTARS_CUSTOM_ROSTER backend_open '%.*s' -> '%s'\n",
++                        static_cast<int>(rel_path.size()), rel_path.data(), host->string().c_str());
++            std::fflush(stdout);
++            return std::move(file);
++        }
++        return nullptr;
++    }
++
++    std::unique_ptr<IDirectory> OpenDir(std::string_view) override {
++        return nullptr;
++    }
++
++    bool IsReadOnly() const override {
++        return true;
++    }
++
++    std::optional<std::filesystem::path> RootHostPath() const override {
++        return std::nullopt;
++    }
++
++    std::filesystem::path RootPath() const override {
++        return {};
++    }
++
++    std::optional<std::vector<u8>> ReadFile(std::string_view rel_path) const override {
++        const auto host = JStarsCustomRoster::ResolveDynamicHostPath(rel_path);
++        if (!host) return std::nullopt;
++        std::ifstream f(*host, std::ios::binary | std::ios::ate);
++        if (!f) return std::nullopt;
++        const auto sz = f.tellg();
++        if (sz < 0) return std::nullopt;
++        std::vector<u8> buf(static_cast<size_t>(sz));
++        f.seekg(0);
++        f.read(reinterpret_cast<char*>(buf.data()), sz);
++        return f ? std::optional<std::vector<u8>>(std::move(buf)) : std::nullopt;
++    }
++};
++
++} // namespace Core::FileSys
+--- a/project/runtime/windows_port/destroyed_stage.hpp
++++ b/project/runtime/windows_port/destroyed_stage.hpp
+@@ -10,6 +10,11 @@
+ inline bool force_destroyed{};
+ inline uintptr_t base{};
+ inline JStarsTraining::EntryHook bind_hook,render_hook,confirm_hook;
++// Add-on stages observe the same native entry points.
++inline void (*custom_roster_before_confirm)(void*){};
++inline void (*custom_roster_preview)(void*){};
++inline void (*custom_roster_map_load)(const void*){};
++inline void (*custom_roster_draw)(void*,float){};
+ using NativeWorldBind=void(__attribute__((sysv_abi))*)(void*);
+ inline void (*around_world_bind)(void*,NativeWorldBind){};
+ inline JStarsTraining::EntryHook spear_update_hook,spear_timer_hook,spear_draw_hook;
+@@ -70,6 +75,7 @@
+     // Stage row IDs (0 and 3) map to section zero.
+     const int item=row>=0 && row<100 && navigation?navigation[row*5+4]:-1;
+     const bool stage=item==0 || item==3;
++    if(stage && custom_roster_before_confirm)custom_roster_before_confirm(menu);
+     using Native=void(__attribute__((sysv_abi))*)(void*);
+     reinterpret_cast<Native>(confirm_hook.Original())(menu);
+     if(stage)AcceptStage(Field<int>(menu,0xa8));
+@@ -77,6 +83,7 @@
+ // This is the post-selection stage presentation, NOT the interactive selector.
+ // No retained panel pointer is dereferenced by input or rendering threads.
+ inline void Preview(void* panel) {
++    if(custom_roster_preview)custom_roster_preview(panel);
+     std::lock_guard lock(gate);
+     const int state=Field<int>(panel,0x48),map=Field<int>(panel,0x4c);
+     panel_state=state;preview_map=map;preview_context=0;
+@@ -97,6 +104,7 @@
+     return std::string(Name(preview_map))+(preview_map==10?" (No Hazards)":" (Destroyed)");
+ }
+ inline void Draw(void* context,float depth) {
++    if(custom_roster_draw)custom_roster_draw(context,depth);
+     const auto address=reinterpret_cast<uintptr_t>(context);
+     if(!address || address!=preview_context.load(std::memory_order_relaxed))return;
+     const auto text=Label(address);
+@@ -108,6 +116,7 @@
+     JStarsTraining::Live::DrawLabels({&label,1},depth,base);
+ }
+ inline void BeforeMapLoad(const void* request) {
++    if(custom_roster_map_load)custom_roster_map_load(request);
+     std::lock_guard lock(gate);
+     loaded_map=request?Field<int>(request,0):-1;
+     // The native Free Battle builder publishes mode 0 before loading. Network
+--- a/project/runtime/windows_port/latency_adapt.py
++++ b/project/runtime/windows_port/latency_adapt.py
+@@ -101,6 +101,11 @@
+             if (JStarsLatency::route_pad_buttons) {
+                 buttons = JStarsLatency::route_pad_buttons(handle, local_player, buttons);
+                 pData[i].buttons = static_cast<decltype(pData[i].buttons)>(buttons);
++                if (JStarsLatency::pad_captured.load()) {
++                    pData[i].leftStick = {128, 128};
++                    pData[i].rightStick = {128, 128};
++                    pData[i].analogButtons.l2 = pData[i].analogButtons.r2 = 0;
++                }
+             }
+             JStarsLatency::Record("pad_delivery", handle, buttons);
+         }
+--- a/project/runtime/windows_port/latency_trace.hpp
++++ b/project/runtime/windows_port/latency_trace.hpp
+@@ -22,6 +22,7 @@
+ };
+ inline std::atomic<bool> enabled{};
+ inline uint32_t (*route_pad_buttons)(int, int, uint32_t){};
++inline std::atomic<bool> pad_captured{false};   // the creator screen is open: the game sees no input
+ inline std::atomic<bool> training_step_owns_dpad_right{};
+ inline bool replus_guard_priority{};
+ inline constexpr uint32_t GuardPriorityButtons(uint32_t buttons) {
+--- a/project/runtime/windows_port/main.cpp
++++ b/project/runtime/windows_port/main.cpp
+@@ -21,6 +21,8 @@
+ #include "gallery_replay_native.hpp"
+ #include "replus_effort_counter.hpp"
+ #include "destroyed_stage.hpp"
++#include "custom_roster.hpp"
++#include "creator_screen.hpp"
+ #include "training_tools_overlay.hpp"
+ #include "custom_bgm.hpp"
+ #include "replus_color_palette_assets.hpp"
+@@ -456,8 +458,11 @@
+         }
+         if (distribution_ruleset == "replus" ||
+             JStarsTraining::Live::enabled || !JStarsMotionProbe::saiki_flight_prototype.empty() ||
+-            JStarsMotionProbe::momo_instant_air_square)
++            JStarsMotionProbe::momo_instant_air_square || !online)
+             JStarsLatency::route_pad_buttons = [](int handle, int local_player, uint32_t buttons) {
++                buttons=JStarsCreator::RoutePad(local_player,buttons);
++                JStarsLatency::pad_captured.store(JStarsCreator::open.load());
++                JStarsCustomRoster::ObservePad(local_player,buttons);
+                 JStarsDestroyedStage::ObservePad(local_player,buttons);
+                 if (JStarsMotionProbe::fast_r2_animations) {
+                     const auto action_buttons=JStarsBattleControls::Remap(buttons,JStarsBattleControls::Get(local_player));
+@@ -500,6 +505,14 @@
+         }
+         JStars::check(!game.empty(),"use the Project Recomp GUI or provide --game <folder>");
+         auto eboot=JStars::validated_eboot(game);
++        if(!online && !validate_game){
++            // Add-on fighters, stages and the character creator are for local play only.
++            JStarsCustomRoster::Load(eboot.parent_path());
++            JStarsCreator::Load(eboot.parent_path());
++            JStarsCustomRoster::observe_file=&JStarsCreator::ObserveFile;
++            JStarsCustomRoster::live_updates=JStarsCreator::available;
++            JStarsCreator::fighter_built=[]{JStarsCustomRoster::reload_pending.store(true);};
++        }
+         if (distribution) {
+             try {
+                 JStarsColorPalette::art = JStarsColorPalette::Art::Load(eboot.parent_path());
+@@ -824,6 +837,8 @@
+         static JStarsColorPaletteUi::Overlay color_palette_overlay;
+         if (JStarsColorPalette::enabled) ImGui::Layer::AddLayer(&color_palette_overlay);
+         if(JStarsOnline::friendly_formats)ImGui::Layer::AddLayer(&channel_overlay);
++        static JStarsCreator::CreatorScreen creator_screen;
++        if(JStarsCreator::available)ImGui::Layer::AddLayer(&creator_screen);
+         if(JStarsTraining::Live::enabled){
+             JStarsTraining::Live::read_step_input=[] {
+                 const auto& controllers=*Common::Singleton<Input::GameControllers>::Instance();
+--- a/project/runtime/windows_port/native_input_latency.hpp
++++ b/project/runtime/windows_port/native_input_latency.hpp
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ #pragma once
++#include "page_query.hpp"
+ #include "training_hooks.hpp"
+ #include "latency_trace.hpp"
+ #include <cstring>
+@@ -14,7 +15,7 @@
+ }
+ inline bool Readable(uintptr_t address,size_t bytes){
+     MEMORY_BASIC_INFORMATION region{};
+-    return address && VirtualQuery(reinterpret_cast<const void*>(address),&region,sizeof(region)) &&
++    return address && QueryPage(reinterpret_cast<const void*>(address),bytes,&region) &&
+         region.State==MEM_COMMIT && !(region.Protect&(PAGE_GUARD|PAGE_NOACCESS)) &&
+         address>=reinterpret_cast<uintptr_t>(region.BaseAddress) &&
+         bytes<=region.RegionSize-(address-reinterpret_cast<uintptr_t>(region.BaseAddress));
+--- /dev/null
++++ b/project/runtime/windows_port/page_query.hpp
+@@ -0,0 +1,25 @@
++#pragma once
++#include <Windows.h>
++#include <Psapi.h>
++#include <cstdint>
++
++// VirtualQuery measures the whole region around an address, which takes longer the more memory a stage uses.
++// This answers for the single page when the range fits in one resident page, and falls back to VirtualQuery otherwise.
++inline SIZE_T QueryPage(const void* address, size_t bytes, MEMORY_BASIC_INFORMATION* out) {
++    constexpr uintptr_t Page = 0x1000;
++    const auto at = reinterpret_cast<uintptr_t>(address);
++    if (bytes && (at & (Page - 1)) + bytes <= Page) {
++        PSAPI_WORKING_SET_EX_INFORMATION info{};
++        info.VirtualAddress = reinterpret_cast<void*>(at & ~(Page - 1));
++        if (K32QueryWorkingSetEx(GetCurrentProcess(), &info, sizeof(info)) && info.VirtualAttributes.Valid &&
++            info.VirtualAttributes.Win32Protection) {
++            *out = {};
++            out->BaseAddress = info.VirtualAddress;
++            out->RegionSize = Page;
++            out->State = MEM_COMMIT;
++            out->Protect = static_cast<DWORD>(info.VirtualAttributes.Win32Protection);
++            return sizeof(*out);
++        }
++    }
++    return VirtualQuery(address, out, sizeof(*out));
++}
+--- a/project/runtime/windows_port/replus_color_palette_ui.hpp
++++ b/project/runtime/windows_port/replus_color_palette_ui.hpp
+@@ -38,6 +38,7 @@
+     PrivateSelectorScope& operator=(const PrivateSelectorScope&) = delete;
+ };
+ inline JStarsTraining::EntryHook input_hook;
++inline void (*observe_character_select)(void*){}; // add-on roster: runs after every update of the screen
+ inline std::atomic<bool> art_ready{};
+ inline std::atomic<uint64_t> shown_at{};
+ inline std::atomic<uint32_t> shown_view{};
+@@ -197,7 +198,7 @@
+     return false;
+ }
+ 
+-inline void __attribute__((sysv_abi)) Input(void* object) {
++inline void InputUpdate(void* object) {
+     // The process can be signed in while a local selector owns input.
+     // Linked peer scenes must reach native dispatch unchanged.
+     if (!OwnsInput(object)) {
+@@ -222,6 +223,11 @@
+     Publish({.available = available}, GetTickCount64());
+ }
+ 
++inline void __attribute__((sysv_abi)) Input(void* object) {
++    InputUpdate(object);
++    if (observe_character_select) observe_character_select(object);
++}
++
+ inline void Prepare(uintptr_t image, size_t size) {
+     if (!JStarsColorPalette::enabled) return;
+     base = image;
+--- a/project/runtime/windows_port/training_hooks.hpp
++++ b/project/runtime/windows_port/training_hooks.hpp
+@@ -312,6 +312,25 @@
+             (rva==0xc720 && verified_prefix==JStarsMods::Hex("554889e54157415653504989fe31c0"));
+         admitted = admitted || (rva==0xbf3f0 &&
+             verified_prefix==JStarsMods::Hex("554889e54156534883ec10c5fa1145ec"));
++        // Add-on roster, custom stages and enlarged stage memory.
++        admitted = admitted ||
++            (rva==0x255c30 && verified_prefix==JStarsMods::Hex("554889e54157415641554154534881ecf8000000")) ||
++            (rva==0x487810 && verified_prefix==JStarsMods::Hex("554889e54157415641554154534881eca8020000")) ||
++            (rva==0x487e50 && verified_prefix==JStarsMods::Hex("554889e5415741564154534881e4e0ffffff")) ||
++            (rva==0xfc620 && verified_prefix==JStarsMods::Hex("554889e5415741564154534989fc")) ||
++            (rva==0xfd620 && verified_prefix==JStarsMods::Hex("554889e54157415641554154534883ec38")) ||
++            (rva==0x109a20 && verified_prefix==JStarsMods::Hex("554889e54157415641554154534881ec98000000")) ||
++            (rva==0x109bc0 && verified_prefix==JStarsMods::Hex("554889e54157415641554154534881ec88000000")) ||
++            (rva==0x110ca0 && verified_prefix==JStarsMods::Hex("554889e54157415641554154534881eca8000000")) ||
++            (rva==0x2042d0 && verified_prefix==JStarsMods::Hex("554889e541565389f34989fe41837e0800")) ||
++            (rva==0x195e10 && verified_prefix==JStarsMods::Hex("554889e54156534989f64889fb418b4608")) ||
++            (rva==0x195900 && verified_prefix==JStarsMods::Hex("554889e54157415641554154534881ec88000000")) ||
++            (rva==0x195050 && verified_prefix==JStarsMods::Hex("554889e54157415653504889fb488b03")) ||
++            (rva==0x195230 && verified_prefix==JStarsMods::Hex("554889e54157415653504889fb488b03")) ||
++            (rva==0x97a40 && verified_prefix==JStarsMods::Hex("554889e541574156415541545350")) ||
++            (rva==0x287730 && verified_prefix==JStarsMods::Hex("554889e54157415653504989f64889fb")) ||
++            (rva==0x2a7fc0 && verified_prefix==JStarsMods::Hex("554889e553504189c989d14889fb")) ||
++            (rva==0x4386d0 && verified_prefix==JStarsMods::Hex("554889e54157415641554154534883ec384989f6"));
+         Require(admitted,"hook site/prefix has not been decoded and admitted");
+         Require(rva<=module_size && verified_prefix.size()<=module_size-rva &&
+                 base<=UINTPTR_MAX-module_size,"hook outside module");
+--- a/project/runtime/windows_port/training_runtime.hpp
++++ b/project/runtime/windows_port/training_runtime.hpp
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ #pragma once
++#include "page_query.hpp"
+ #include "training_hooks.hpp"
+ #include "replus_auxiliary.hpp"
+ #include "training_menu.hpp"
+@@ -546,7 +547,7 @@
+     if(!p || n>UINTPTR_MAX-p)return false;
+     const auto end=p+n;
+     while(p<end){MEMORY_BASIC_INFORMATION m{};
+-        if(!VirtualQuery(reinterpret_cast<void*>(p),&m,sizeof(m)) || m.State!=MEM_COMMIT ||
++        if(!QueryPage(reinterpret_cast<void*>(p),1,&m) || m.State!=MEM_COMMIT ||
+            (m.Protect&(PAGE_NOACCESS|PAGE_GUARD)))return false;
+         auto next=reinterpret_cast<uintptr_t>(m.BaseAddress)+m.RegionSize;
+         if(next<=p)return false;p=std::min(next,end);
+@@ -5995,7 +5996,7 @@
+     const auto end=p+n;
+     while(p<end){
+         MEMORY_BASIC_INFORMATION m{};
+-        if(!VirtualQuery(reinterpret_cast<void*>(p),&m,sizeof(m)) || m.State!=MEM_COMMIT ||
++        if(!QueryPage(reinterpret_cast<void*>(p),1,&m) || m.State!=MEM_COMMIT ||
+            (m.Protect&(PAGE_NOACCESS|PAGE_GUARD)))return false;
+         const auto protect=m.Protect&0xff;
+         if(protect!=PAGE_READWRITE && protect!=PAGE_WRITECOPY &&
+@@ -6029,7 +6030,7 @@
+         for(size_t i=0;i<count_;++i)
+             if(p>=regions_[i].begin && end<=regions_[i].end)return regions_[i].protection;
+         MEMORY_BASIC_INFORMATION m{};
+-        if(!VirtualQuery(reinterpret_cast<const void*>(p),&m,sizeof(m)) ||
++        if(!QueryPage(reinterpret_cast<const void*>(p),bytes,&m) ||
+            m.State!=MEM_COMMIT || (m.Protect&(PAGE_NOACCESS|PAGE_GUARD)))return 0;
+         const auto begin=reinterpret_cast<uintptr_t>(m.BaseAddress);
+         if(p<begin || m.RegionSize>UINTPTR_MAX-begin || end>begin+m.RegionSize)return 0;
+--- a/upstream/externals/libressl/include/compat/endian.h
++++ b/upstream/externals/libressl/include/compat/endian.h
+@@ -76,7 +76,7 @@
+ #define be64toh(x) OSSwapBigToHostInt64(x)
+ #endif /* __APPLE__ */
+ 
+-#if defined(_WIN32) && !defined(HAVE_ENDIAN_H)
++#if defined(_WIN32) && (!defined(HAVE_ENDIAN_H) || defined(_MSC_VER))
+ #include <winsock2.h>
+ 
+ #define be16toh(x) ntohs((x))
+--- a/upstream/src/video_core/amdgpu/regs_shader.h
++++ b/upstream/src/video_core/amdgpu/regs_shader.h
+@@ -3,6 +3,7 @@
+ 
+ #pragma once
+ 
++#include <xxhash.h>
+ #include "common/assert.h"
+ #include "common/types.h"
+ #include "shader_recompiler/params.h"
+@@ -247,13 +248,20 @@
+     UNREACHABLE_MSG("Shader binary info not found.");
+ }
+ 
+-static constexpr Shader::ShaderParams GetParams(const auto& sh) {
++// The hash in the binary header is only a label written by the compiler: a mod can change the code and
++// keep the label. The code itself is made part of the identity (upper half), so a changed shader never
++// shares compiled programs or disk cache entries with the original one.
++static inline u64 ShaderIdentity(const BinaryInfo& bininfo, const u32* code) {
++    return bininfo.shader_hash ^ (XXH3_64bits(code, bininfo.length) << 32);
++}
++
++static inline Shader::ShaderParams GetParams(const auto& sh) {
+     const auto* code = sh.template Address<u32*>();
+     const auto& bininfo = SearchBinaryInfo(code);
+     return {
+         .user_data = sh.user_data,
+         .code = std::span{code, bininfo.length / sizeof(u32)},
+-        .hash = bininfo.shader_hash,
++        .hash = ShaderIdentity(bininfo, code),
+     };
+ }
+ 
+--- a/upstream/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
++++ b/upstream/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
+@@ -13,7 +13,7 @@
+ namespace Serialization {
+ /* You should increment versions below once corresponding serialization scheme is changed. */
+ static constexpr u32 ShaderBinaryVersion = 11u;
+-static constexpr u32 ShaderMetaVersion = 6u;
++static constexpr u32 ShaderMetaVersion = 7u; // 7: program hash includes the code
+ static constexpr u32 PipelineKeyVersion = 3u;
+ } // namespace Serialization
+ 
+--- a/upstream/src/video_core/renderer_vulkan/vk_shader_hle.cpp
++++ b/upstream/src/video_core/renderer_vulkan/vk_shader_hle.cpp
+@@ -112,7 +112,7 @@
+ 
+ bool ExecuteShaderHLE(const Shader::Info& info, const AmdGpu::Regs& regs,
+                       const AmdGpu::ComputeProgram& cs_program, Rasterizer& rasterizer) {
+-    switch (info.pgm_hash) {
++    switch (static_cast<u32>(info.pgm_hash)) { // the label alone, see AmdGpu::ShaderIdentity
+     case COPY_SHADER_HASH:
+         return ExecuteCopyShaderHLE(info, cs_program, rasterizer);
+     default:
+--- a/upstream/src/video_core/texture_cache/image.cpp
++++ b/upstream/src/video_core/texture_cache/image.cpp
+@@ -161,15 +161,25 @@
+ 
+     constexpr auto tiling = vk::ImageTiling::eOptimal;
+     const auto supported_format = instance.GetSupportedFormat(info.pixel_format, format_features);
+-    const vk::PhysicalDeviceImageFormatInfo2 format_info{
++    vk::PhysicalDeviceImageFormatInfo2 format_info{
+         .format = supported_format,
+         .type = ConvertImageType(info.type),
+         .tiling = tiling,
+         .usage = usage_flags,
+         .flags = flags,
+     };
+-    const auto image_format_properties =
++    auto image_format_properties =
+         instance.GetPhysicalDevice().getImageFormatProperties2(format_info);
++    if (image_format_properties.result == vk::Result::eErrorFormatNotSupported &&
++        info.props.is_block) {
++        // Storage is only requested in case a compressed image is written through an uncompressed
++        // view. Some drivers (AMD 32.0.21045) refuse it for BC5 and BC6H, and creating the image
++        // against that answer is undefined.
++        usage_flags &= ~vk::ImageUsageFlagBits::eStorage;
++        format_info.usage = usage_flags;
++        image_format_properties =
++            instance.GetPhysicalDevice().getImageFormatProperties2(format_info);
++    }
+     if (image_format_properties.result == vk::Result::eErrorFormatNotSupported) {
+         LOG_ERROR(Render_Vulkan, "image format {} type {} is not supported (flags {}, usage {})",
+                   vk::to_string(supported_format), vk::to_string(format_info.type),

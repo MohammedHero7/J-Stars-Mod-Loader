@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
+#include <set>
 #include "mods.hpp"
 #include "training_hooks.hpp"
 #include "training_runtime.hpp"
 #include "stage_trace.hpp"
 #include "destroyed_stage.hpp"
+#include "replus_color_palette_ui.hpp"
+#include "replus_naruto_clone.hpp"
 #include "core/libraries/kernel/memory.h"
 #include <algorithm>
 #include <array>
@@ -42,22 +45,38 @@ struct CustomCharacter {
     std::string author;
     int base_character_id{0};
     int ui_slot{0};
+    int tag{0};                                       // names this version of the fighter's files to the game's loaders; a rebuilt fighter gets a new one
+    std::string stamp;                                // files, sizes and times the tag stands for
     std::unordered_map<std::string, fs::path> files; // normalized rel under data/PS4/ -> host path
 };
 
+// A stage's own fog and tone, from map00_look.json beside its map00_v.pak. Without the file the base stage's look stays.
+struct StageLook {
+    bool set{};
+    std::array<float, 5> tone{};
+    std::array<float, 6> fog{};                        // height, start, distance power, falloff, density, most
+    std::array<unsigned char, 3> fog_rgb{};
+};
+
 struct CustomMap {
+    StageLook look;
     std::string id;
     std::string name;
     std::u16string name_u16;
     std::string author;
     int base_map_id{0};
     int ui_slot{0};
+    float view_distance{5000.f};                      // metres
     std::unordered_map<std::string, fs::path> files; // normalized rel under data/PS4/ -> host path
 };
 
 inline std::recursive_mutex gate;
 inline uintptr_t base{};
 inline bool loaded{};
+inline bool live_updates{};                           // the character creator can add fighters while the game runs
+inline std::atomic<bool> reload_pending{false};       // set when a fighter was built; taken up on the next entry to Character Select
+inline fs::path roster_folder;
+inline int next_tag{1};
 inline std::vector<CustomCharacter> characters;
 inline std::vector<CustomMap> maps;
 inline fs::path ui_srd_path;   // standalone Add-on UI texture pack written by the Mod Loader (custom-ui.srd/.srdv)
@@ -94,6 +113,7 @@ inline thread_local int tl_loading_custom_char{-1};
 // Hooks
 inline JStarsTraining::EntryHook css_hook;
 inline JStarsTraining::EntryHook binder_find_hook;
+inline void (*observe_file)(const char*){};   // every file name the game looks up (creator screen: which menu is open)
 inline JStarsTraining::EntryHook binder_size_hook;
 inline JStarsTraining::EntryHook fallback_confirm_hook;
 inline JStarsTraining::EntryHook fallback_render_hook;
@@ -118,6 +138,149 @@ inline JStarsTraining::EntryHook stage_label_static_hook;
 inline JStarsTraining::EntryHook stage_label_slide_hook;
 
 // Expanded Geometry / VRAM / Main / Dynamic Packet memory limit hooks (always active!)
+// ---------------------------------------------------------------- Large Add-on Stages
+// The battle stage has one fixed block per file: 43.74 MB for map*_v.pak and 5.04 MB for map*_m.pak. Both follow the largest
+// installed Add-on Stage, so a stage can carry its source's full geometry and textures. Sizes come from the packs' own headers.
+inline constexpr uint32_t StageVideoBlock = 0x2bbe000u;
+inline constexpr uint32_t StageMainBlock  = 0x509000u;
+inline uint64_t largest_stage_video{};
+inline uint64_t largest_stage_main{};
+
+/// Bytes a pack needs in memory: unpacked in place, so the larger of the stored and the unpacked size, plus slack.
+inline uint64_t PackMemory(const fs::path& path) {
+    std::error_code ec;
+    const uint64_t stored = fs::file_size(path, ec);
+    if (ec) return 0;
+    unsigned char h[32]{};
+    std::ifstream f(path, std::ios::binary);
+    f.read(reinterpret_cast<char*>(h), sizeof(h));
+    uint64_t unpacked = 0;
+    if (f.gcount() == sizeof(h) && std::memcmp(h, "$CMP", 4) == 0) {
+        unpacked = (uint64_t(h[16]) << 24) | (uint64_t(h[17]) << 16) | (uint64_t(h[18]) << 8) | h[19];
+    }
+    return (std::max(stored, unpacked) + 0x40000ull + 0xffffull) & ~0xffffull;
+}
+
+inline void MeasureStages() {
+    largest_stage_video = largest_stage_main = 0;
+    for (const auto& m : maps) {
+        for (const auto& [rel, host] : m.files) {
+            if (rel.find("map/battle_map/map") == std::string::npos) continue;
+            if (rel.ends_with("_v.pak")) largest_stage_video = std::max(largest_stage_video, PackMemory(host));
+            else if (rel.ends_with("_m.pak") && rel.find("_param_") == std::string::npos) largest_stage_main = std::max(largest_stage_main, PackMemory(host));
+        }
+    }
+    // The console's video heap holds 3,072 MB in total; a stage may use up to 2,048 MB of it.
+    largest_stage_video = std::min<uint64_t>(largest_stage_video, 2048ull * 1024 * 1024);
+    largest_stage_main = std::min<uint64_t>(largest_stage_main, 11ull * 1024 * 1024);      // inside the 12 MB battle block
+}
+
+/// View distance: the game draws up to 5 km. Imported stages have scenery (and their sky) much further out.
+inline JStarsTraining::EntryHook post_effect_hook;
+inline std::atomic<const StageLook*> active_look{};
+
+// The post effect settings are shared by every stage with the same number: the game gets an edited copy, never edited data.
+inline void __attribute__((sysv_abi)) PostEffectHook(char* self) {
+    using Native = void(__attribute__((sysv_abi))*)(char*);
+    const auto native = reinterpret_cast<Native>(post_effect_hook.Original());
+    const auto* look = active_look.load(std::memory_order_acquire);
+    auto*& data = *reinterpret_cast<char**>(self + 0x58);
+    constexpr size_t Size = 0x320;
+    if (!look || !data || std::memcmp(data, "POSTPROCESSENTRYafter drawing map&", 34) != 0 ||
+        std::memcmp(data + 0x1f0, "[003]ZFog", 9) != 0 || std::memcmp(data + 0x150, "[002]Exponential", 16) != 0) {
+        native(self);
+        return;
+    }
+    alignas(16) static thread_local char copy[Size];
+    std::memcpy(copy, data, Size);
+    std::memcpy(copy + 0x58, look->tone.data(), 20);
+    const int off = 0, on = 1;
+    std::memcpy(copy + 0x1f0 + 0x48, &off, 4);         // the base stage's distance fog
+    std::memcpy(copy + 0x150 + 0x48, &on, 4);
+    std::memcpy(copy + 0x150 + 0x60, look->fog.data(), 24);
+    std::memcpy(copy + 0x150 + 0x78, look->fog_rgb.data(), 3);
+    char* const stock = data;
+    data = copy;
+    native(self);
+    data = stock;
+}
+
+inline void SetViewDistance(float far_clip) {
+    static float current = 5000.f;
+    if (!base || current == far_clip) return;
+    std::vector<unsigned char> was(4), now(4);
+    std::memcpy(was.data(), &current, 4);
+    std::memcpy(now.data(), &far_clip, 4);
+    const size_t at[] = {0x79f4b, 0x79f62, 0x2ae63b};
+    for (const size_t rva : at) {
+        if (std::memcmp(reinterpret_cast<const void*>(base + rva), was.data(), 4) != 0) {
+            std::printf("JSTARS_CUSTOM_ROSTER view distance: unexpected code at 0x%zx, left alone\n", rva);
+            std::fflush(stdout);
+            return;
+        }
+    }
+    for (const size_t rva : at) {
+        auto* p = reinterpret_cast<void*>(base + rva);
+        DWORD old{}, ignored{};
+        if (!VirtualProtect(p, 4, PAGE_EXECUTE_READWRITE, &old)) return;
+        std::memcpy(p, now.data(), 4);
+        VirtualProtect(p, 4, old, &ignored);
+        FlushInstructionCache(GetCurrentProcess(), p, 4);
+    }
+    current = far_clip;
+    std::printf("JSTARS_CUSTOM_ROSTER view distance %.0f m\n", far_clip);
+    std::fflush(stdout);
+}
+
+// The stage collision grid keeps up to 16 entries per cell; the 16th is an overflow group taken from a spare pool.
+// Same behaviour as the game's own function at 0x3e3e80, but a damaged cell is reported instead of followed.
+inline void* __attribute__((sysv_abi)) GridCellForInsert(char* grid, char* cell) {
+    const auto pool = *reinterpret_cast<char**>(grid + 0x48);
+    const auto count = [](char* c) -> int& { return *reinterpret_cast<int*>(c + 0x40); };
+    static int reports = 0;
+    for (int depth = 0; count(cell) >= 16; ++depth) {
+        char* next = nullptr;
+        for (int i = 0; i < 16 && !next; ++i)
+            if (*reinterpret_cast<char**>(cell + 0x60 + 0x18 * i) == pool) next = *reinterpret_cast<char**>(cell + 0x58 + 0x18 * i);
+        if (!next || depth > 100000) {
+            if (reports++ < 4) {
+                std::printf("JSTARS_GRID bad cell %p depth %d count %d pool %p spare %d root %p\n", (void*)cell, depth, count(cell), (void*)pool,
+                            *reinterpret_cast<int*>(grid + 0x10), *reinterpret_cast<void**>(grid + 0x40));
+                std::fflush(stdout);
+            }
+            count(cell) = 15;
+            break;
+        }
+        cell = next;
+    }
+    if (count(cell) < 15) return cell;
+    int* used = *reinterpret_cast<int**>(grid + 0x50);
+    const int spare = *reinterpret_cast<int*>(grid + 0x10);
+    int k = 0;
+    while (k < spare && used[k]) ++k;
+    if (k >= spare) {
+        if (reports++ < 4) { std::printf("JSTARS_GRID spare groups exhausted (%d)\n", spare); std::fflush(stdout); }
+        count(cell) = 14;
+        return cell;
+    }
+    used[k] = 1;
+    char* g = pool + size_t(k) * 0x1d0;
+    *reinterpret_cast<int*>(g + 0x20) = 1;
+    *reinterpret_cast<int*>(g + 0x24) = 1;
+    *reinterpret_cast<int*>(g + 0x28) = 1;
+    *reinterpret_cast<char**>(g + 0x30) = cell;
+    *reinterpret_cast<void**>(g + 0x38) = nullptr;
+    *reinterpret_cast<int*>(g + 0x40) = 0;
+    *reinterpret_cast<void**>(g + 0x48) = nullptr;
+    const int n = count(cell);
+    *reinterpret_cast<int*>(cell + 0x50 + 0x18 * n) = 0;
+    *reinterpret_cast<char**>(cell + 0x58 + 0x18 * n) = g;
+    *reinterpret_cast<char**>(cell + 0x60 + 0x18 * n) = pool;
+    count(cell) = n + 1;
+    for (char* c = cell; c && !*reinterpret_cast<int*>(c + 0x28); c = *reinterpret_cast<char**>(c + 0x30)) *reinterpret_cast<int*>(c + 0x28) = 1;
+    return g;
+}
+
 inline JStarsTraining::EntryHook subheap_init_hook;
 inline JStarsTraining::EntryHook dynamic_packet_init_hook;
 inline JStarsTraining::EntryHook alloc_slot_block_hook;
@@ -146,6 +309,9 @@ inline void __attribute__((sysv_abi)) SubHeapInitHook(
                 expanded = static_cast<uint32_t>(std::min<uint64_t>(
                     std::max<uint64_t>(scaled, 64ull * 1024ull * 1024ull),
                     128ull * 1024ull * 1024ull));
+            }
+            if (size == StageVideoBlock && largest_stage_video) {
+                expanded = std::max<uint32_t>(expanded, static_cast<uint32_t>((largest_stage_video + 0x1000000ull + 0xfffffull) & ~0xfffffull));
             }
         } else if (heap_idx == 0) {
             // Main RAM (_m.pak models/skeletons) ONLY has a 240 MB (0x0f000000) master heap!
@@ -186,7 +352,11 @@ inline void __attribute__((sysv_abi)) AllocSlotBlockHook(
     uint32_t expanded = size;
     if (loader && size > 0) {
         const int pool_id = JStarsMotionProbe::Field<int>(loader, 0x20);
-        if (pool_id >= 16 && pool_id <= 21) {
+        if (mem_type == 1 && size == StageVideoBlock) {
+            expanded = std::max<uint32_t>(size, static_cast<uint32_t>(largest_stage_video));
+        } else if (mem_type == 0 && size == StageMainBlock) {
+            expanded = std::max<uint32_t>(size, static_cast<uint32_t>(largest_stage_main));
+        } else if (pool_id >= 16 && pool_id <= 21) {
             // Battle Character Slots 1..6 (0x28a780 calls 0x293e70 with hardcoded 0x5b0800 / 0x1004000 / 0x87000!)
             if (mem_type == 2 && size >= 0x40000u) {
                 expanded = std::max<uint32_t>(size, 20u * 1024u * 1024u); // Geometry (_i.pak): 540 KB -> 20 MB (inside 24 MB SubHeap)
@@ -311,9 +481,10 @@ inline std::optional<fs::path> ResolveDynamicHostPath(std::string_view mount_rel
             try {
                 const size_t idx = static_cast<size_t>(std::stoul(key.substr(kCharPrefix.size(), slash - kCharPrefix.size())));
                 const std::string inner = key.substr(slash + 1);
-                if (idx < characters.size()) {
-                    auto it = characters[idx].files.find(inner);
-                    if (it != characters[idx].files.end()) {
+                const auto who = std::find_if(characters.begin(), characters.end(), [&](const CustomCharacter& c) { return static_cast<size_t>(c.tag) == idx; });
+                if (who != characters.end()) {
+                    auto it = who->files.find(inner);
+                    if (it != who->files.end()) {
                         std::error_code ec;
                         if (fs::is_regular_file(it->second, ec)) {
                             return it->second;
@@ -337,6 +508,9 @@ inline std::optional<fs::path> ResolveDynamicHostPath(std::string_view mount_rel
 
 inline bool Load(const fs::path& game_folder) {
     std::lock_guard lock(gate);
+    roster_folder = game_folder;
+    std::unordered_map<std::string, std::pair<int, std::string>> known;
+    for (const auto& c : characters) known[c.id] = {c.tag, c.stamp};
     characters.clear();
     maps.clear();
     active_overrides.clear();
@@ -371,9 +545,14 @@ inline bool Load(const fs::path& game_folder) {
                         const fs::path hp = fs::u8path(it.value().get<std::string>());
                         if (fs::is_regular_file(hp, ec)) {
                             c.files[NormalizeRel(it.key())] = hp;
+                            const auto size = fs::file_size(hp, ec);
+                            const auto time = fs::last_write_time(hp, ec);
+                            c.stamp += it.key() + ":" + std::to_string(size) + ":" + std::to_string(time.time_since_epoch().count()) + ";";
                         }
                     }
                 }
+                const auto old = known.find(c.id);
+                c.tag = old != known.end() && old->second.second == c.stamp ? old->second.first : next_tag++;
                 if (!c.name.empty() && !c.files.empty()) {
                     characters.push_back(std::move(c));
                 }
@@ -398,6 +577,29 @@ inline bool Load(const fs::path& game_folder) {
                         }
                     }
                 }
+                m.view_distance = item.value("view_distance", 0.f);
+                if (!(m.view_distance >= 5000.f)) {
+                    // Stages past the game's own size limit are full source scenes: they need the long view.
+                    m.view_distance = 5000.f;
+                    for (const auto& [rel, host] : m.files) {
+                        if (rel.ends_with("_v.pak") && rel.find("battle_map/") != std::string::npos && PackMemory(host) > 128ull * 1024 * 1024) m.view_distance = 100000.f;
+                    }
+                }
+                for (const auto& [rel, host] : m.files) {
+                    if (!rel.ends_with("/map00_v.pak")) continue;
+                    std::ifstream in(host.parent_path() / "map00_look.json");
+                    if (!in) continue;
+                    const auto look = nlohmann::json::parse(in, nullptr, false);
+                    if (!look.is_object()) continue;
+                    try {
+                        m.look.tone = look.at("tone").get<std::array<float, 5>>();
+                        m.look.fog = look.at("fog").get<std::array<float, 6>>();
+                        m.look.fog_rgb = look.at("fog_rgb").get<std::array<unsigned char, 3>>();
+                        m.look.set = true;
+                    } catch (const std::exception& e) {
+                        std::printf("JSTARS_CUSTOM_ROSTER stage look ignored: %s\n", e.what());
+                    }
+                }
                 if (!m.name.empty() && !m.files.empty()) {
                     maps.push_back(std::move(m));
                 }
@@ -406,6 +608,7 @@ inline bool Load(const fs::path& game_folder) {
 
         ui_srd_path = fs::u8path(doc.value("ui_srd", std::string{}));
         ui_srdv_path = fs::u8path(doc.value("ui_srdv", std::string{}));
+        MeasureStages();
         loaded = !characters.empty() || !maps.empty();
         std::printf("JSTARS_CUSTOM_ROSTER loaded characters=%zu maps=%zu path=%s\n",
                     characters.size(), maps.size(), manifest_path.string().c_str());
@@ -415,6 +618,33 @@ inline bool Load(const fs::path& game_folder) {
         std::fprintf(stderr, "JSTARS_CUSTOM_ROSTER error: %s\n", ex.what());
         return false;
     }
+}
+
+// Re-reads the roster while the game runs. Called on the game's own thread as Character Select builds its grid, when no match is loading.
+inline void ReloadLocked() {
+    static std::vector<std::vector<CustomCharacter>> retired;        // the game may still hold pointers to names
+    static std::vector<std::vector<CustomMap>> retired_maps;
+    std::array<std::string, 6> seats;
+    for (size_t s = 0; s < seats.size(); ++s)
+        if (const int i = seat_custom_char[s]; i >= 0 && static_cast<size_t>(i) < characters.size()) seats[s] = characters[static_cast<size_t>(i)].id;
+    const std::string map_id = active_map_index >= 0 && static_cast<size_t>(active_map_index) < maps.size() ? maps[static_cast<size_t>(active_map_index)].id : "";
+    const std::string picked_id = selected_map_index >= 0 && static_cast<size_t>(selected_map_index) < maps.size() ? maps[static_cast<size_t>(selected_map_index)].id : "";
+    const auto old_characters = characters;                         // names the tags to keep, and comes back if the file cannot be read
+    const auto old_maps = maps;
+    const bool was_loaded = loaded;
+    retired.push_back(std::move(characters));
+    retired_maps.push_back(std::move(maps));
+    characters = old_characters;
+    if (!Load(roster_folder) || characters.empty()) { characters = old_characters; maps = old_maps; loaded = was_loaded; }
+    for (size_t s = 0; s < seats.size(); ++s)
+        for (size_t i = 0; i < characters.size(); ++i) if (!seats[s].empty() && characters[i].id == seats[s]) seat_custom_char[s] = static_cast<int>(i);
+    for (size_t i = 0; i < maps.size(); ++i) {
+        if (!map_id.empty() && maps[i].id == map_id) active_map_index = static_cast<int>(i);
+        if (!picked_id.empty() && maps[i].id == picked_id) selected_map_index = static_cast<int>(i);
+    }
+    RebuildActiveOverridesLocked();
+    std::printf("JSTARS_CUSTOM_ROSTER reloaded characters=%zu maps=%zu\n", characters.size(), maps.size());
+    std::fflush(stdout);
 }
 
 // ---------------------------------------------------------------------------
@@ -546,6 +776,7 @@ inline void __attribute__((sysv_abi)) BuildCharacterGridHook(void* save_data) {
     reinterpret_cast<Native>(build_grid_hook.Original())(save_data);
 
     std::lock_guard lock(gate);
+    if (reload_pending.exchange(false)) ReloadLocked();
     // Preserve selected custom characters when returning from Stage Select / Battle!
     // Only clear a seat if the game emptied it (status == 2) or changed its char_id away from base_character_id.
     for (int s = 0; s < 6; ++s) {
@@ -803,10 +1034,10 @@ inline void __attribute__((sysv_abi)) LoadSeatHook(void* mgr, int seat, const ui
         // and BattleCharacterLoader (0x28ac00) allocate a completely separate slot & VRAM buffer from vanilla,
         // while still formatting filenames using only low 16 bits (movsx word)!
         const uint64_t tagged_key = (*key_ptr & 0xFFFFFFFF0000FFFFull) |
-                                    (static_cast<uint64_t>(static_cast<uint16_t>(custom_idx + 1)) << 16);
+                                    (static_cast<uint64_t>(static_cast<uint16_t>(characters[static_cast<size_t>(custom_idx)].tag)) << 16);
         std::printf("JSTARS_CUSTOM_ROSTER load_seat seat=%d custom='%s' base_id=%d tag=%d\n",
                     seat, characters[static_cast<size_t>(custom_idx)].name.c_str(),
-                    static_cast<int>(requested_char_id), custom_idx + 1);
+                    static_cast<int>(requested_char_id), characters[static_cast<size_t>(custom_idx)].tag);
         std::fflush(stdout);
         const int prev_tl = tl_loading_custom_char;
         tl_loading_custom_char = custom_idx;
@@ -828,7 +1059,7 @@ inline void __attribute__((sysv_abi)) SetFilePathHook(void* file_obj, const char
             if (idx < characters.size()) {
                 const std::string norm = NormalizeRel(path);
                 if (characters[idx].files.find(norm) != characters[idx].files.end()) {
-                    redirected = "custom_char/" + std::to_string(idx) + "/" + norm;
+                    redirected = "custom_char/" + std::to_string(characters[idx].tag) + "/" + norm;
                 }
             }
         }
@@ -1116,9 +1347,15 @@ inline void BeforeMapLoad(const void* request) {
     std::lock_guard lock(gate);
     RebuildActiveOverridesLocked();
     if (active_map_index >= 0 && static_cast<size_t>(active_map_index) < maps.size()) {
+        const auto& m = maps[static_cast<size_t>(active_map_index)];
         std::printf("JSTARS_CUSTOM_ROSTER map_load active_custom_map='%s' overrides=%zu\n",
-                    maps[static_cast<size_t>(active_map_index)].name.c_str(), active_overrides.size());
+                    m.name.c_str(), active_overrides.size());
         std::fflush(stdout);
+        SetViewDistance(m.view_distance);
+        active_look.store(m.look.set ? &m.look : nullptr, std::memory_order_release);
+    } else {
+        SetViewDistance(5000.f);
+        active_look.store(nullptr, std::memory_order_release);
     }
 }
 
@@ -1127,12 +1364,10 @@ inline void Draw(void*, float) {
     // and the Stage Select < Stage Name > carousel — no extra overlay text needed!
 }
 
-inline void __attribute__((sysv_abi)) CharaSelectUpdate(void* scene) {
-    using Native = void(__attribute__((sysv_abi))*)(void*);
+inline void ObserveCharaSelect(void* scene) {
     if (scene && JStarsMotionProbe::Field<int>(scene, 0x70) == 3) {
         last_css_tick_ms.store(NowMs(), std::memory_order_relaxed);
     }
-    reinterpret_cast<Native>(css_hook.Original())(scene);
     // Keep seat_custom_char synced if the player cancels/clears a seat (status == 2) or switches it to another fighter
     if (base && !characters.empty()) {
         std::lock_guard lock(gate);
@@ -1188,6 +1423,7 @@ inline bool IsCpkLookupPath(const char* path) {
 // Intercepts criFsBinder_FindInternal (0x487810)
 inline int __attribute__((sysv_abi)) BinderFindInternal(
     void* binder, const char* path, int mode, void* info, void* out_extra, int* out_found) {
+    if (observe_file && path) observe_file(path);
     using Native = int(__attribute__((sysv_abi))*)(void*, const char*, int, void*, void*, int*);
     if (binder && IsCpkLookupPath(path) && HasActiveOverride(path)) {
         if (out_found) *out_found = 0;
@@ -1211,7 +1447,15 @@ inline int __attribute__((sysv_abi)) BinderGetFileSize(
     return reinterpret_cast<Native>(binder_size_hook.Original())(binder, path, out_size);
 }
 
+inline void __attribute__((sysv_abi)) CharaSelectUpdate(void* scene) {
+    using Native = void(__attribute__((sysv_abi))*)(void*);
+    reinterpret_cast<Native>(css_hook.Original())(scene);
+    ObserveCharaSelect(scene);
+}
+
 inline void Prepare(uintptr_t address, size_t size, bool destroyed_stages_active, bool training_active) {
+    // Online play needs the unmodified game: nothing of the add-on system is installed there.
+    if (JStarsNetworkInput::connection_online) return;
     base = address;
     JStarsStageTrace::base = address;
 
@@ -1231,18 +1475,39 @@ inline void Prepare(uintptr_t address, size_t size, bool destroyed_stages_active
     add(alloc_slot_block_hook, 0x293e70, "554889e541574156415541545350448945d4",
         reinterpret_cast<uintptr_t>(&AllocSlotBlockHook));
 
-    if (!loaded) return;
+    add(post_effect_hook, 0x255c30, "554889e54157415641554154534881ecf8000000", reinterpret_cast<uintptr_t>(&PostEffectHook));
+
+    // Model packs address their data file with 29-bit offsets (512 MB). The unused fourth address kind now means "data file, 16-byte steps" (8 GB).
+    JStarsMods::plan.patches.push_back({"custom-roster", 0x338c0e, JStarsMods::Hex("7706"), JStarsMods::Hex("7742")});
+    JStarsMods::plan.patches.push_back({"custom-roster", 0x338c52, JStarsMods::Hex("66666666662e0f1f840000000000"), JStarsMods::Hex("89c848c1e00448034210c3909090")});
+    // The stage's collision grid has 32 spare groups of 16 shapes and no overflow check: detailed collision wrote past its end. 8,192 spare groups (+3.7 MB).
+    JStarsMods::plan.patches.push_back({"custom-roster", 0x90d6a, JStarsMods::Hex("41b920000000"), JStarsMods::Hex("41b900200000")});
+    // The per-stage grid is created with no spare groups at all: give it 1,024.
+    JStarsMods::plan.patches.push_back({"custom-roster", 0x26fe90, JStarsMods::Hex("8b8b88000000"), JStarsMods::Hex("b90004000090")});
+    JStarsMods::plan.patches.push_back({"custom-roster", 0x26fec4, JStarsMods::Hex("448b8b88000000"), JStarsMods::Hex("41b90004000090")});
+    {
+        std::vector<unsigned char> jump{0xff, 0x25, 0, 0, 0, 0};
+        const auto target = reinterpret_cast<uintptr_t>(&GridCellForInsert);
+        for (int i = 0; i < 8; ++i) jump.push_back(static_cast<unsigned char>(target >> (8 * i)));
+        JStarsMods::plan.patches.push_back({"custom-roster", 0x3e3e80, JStarsMods::Hex("554889e54156534889f34989fe8b"), jump});
+    }
+
+    if (!loaded && !live_updates) return;
 
     // Dynamic CriFsBinder redirects + Character Select observer
     add(binder_find_hook, 0x487810, "554889e54157415641554154534881eca8020000",
         reinterpret_cast<uintptr_t>(&BinderFindInternal));
     add(binder_size_hook, 0x487e50, "554889e5415741564154534881e4e0ffffff",
         reinterpret_cast<uintptr_t>(&BinderGetFileSize));
-    add(css_hook, 0x106310, "554889e54157415653504989fe418b4670",
-        reinterpret_cast<uintptr_t>(&CharaSelectUpdate));
+    // The colour palette menu owns this entry point when it is on.
+    if (JStarsColorPaletteUi::input_hook.Size())
+        JStarsColorPaletteUi::observe_character_select = &ObserveCharaSelect;
+    else
+        add(css_hook, 0x106310, "554889e54157415653504989fe418b4670",
+            reinterpret_cast<uintptr_t>(&CharaSelectUpdate));
 
     // Native Character Select grid slots (page 07/07 empty slots & 08/08+) + white name bubble
-    if (!characters.empty()) {
+    if (!characters.empty() || live_updates) {
         add(build_grid_hook, 0xfc620, "554889e5415741564154534989fc",
             reinterpret_cast<uintptr_t>(&BuildCharacterGridHook));
         add(confirm_slot_hook, 0xfd620, "554889e54157415641554154534883ec38",
@@ -1259,8 +1524,10 @@ inline void Prepare(uintptr_t address, size_t size, bool destroyed_stages_active
             reinterpret_cast<uintptr_t>(&LoadSeatHook));
         add(set_file_path_hook, 0x287730, "554889e54157415653504989f64889fb",
             reinterpret_cast<uintptr_t>(&SetFilePathHook));
-        add(battle_hud_names_hook, 0xbae20, "554889e54157415641554154534883ec18",
-            reinterpret_cast<uintptr_t>(&BattleHudNamesHook));
+        // The clone test build puts its own markers on this entry point.
+        if (!JStarsNarutoClone::development_enabled)
+            add(battle_hud_names_hook, 0xbae20, "554889e54157415641554154534883ec18",
+                reinterpret_cast<uintptr_t>(&BattleHudNamesHook));
     }
 
     // Native Stage Select < Stage Name > carousel integration

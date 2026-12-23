@@ -1,0 +1,2 @@
+runtime-patches/*.patch -text
+runtime-patches/ps3-port/*.patch -text

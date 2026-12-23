@@ -16,21 +16,25 @@ public sealed class GameAssetIndex
     public IReadOnlyDictionary<string, CpkHeaderInfo> Headers => headers;
     public int TotalCount => allEntries.Count;
 
-    public static GameAssetIndex Load(string gameFolder, string tocBackupDir)
+    public static GameAssetIndex Load(string gameFolder, string tocBackupDir) =>
+        LoadFromDir(GameSpec.GetDataPs4Dir(gameFolder), GameSpec.Cpks, tocBackupDir);
+
+    /// <summary>Indexes the given archives in one folder (data/PS4 of the PS4 game, or PS3_GAME/USRDIR/data/PS3 of the PS3 disc).
+    /// With a TOC backup folder, a backed-up vanilla TOC is preferred so masked entries still resolve (PS4 only; the PS3 disc is never written).</summary>
+    public static GameAssetIndex LoadFromDir(string dataDir, IEnumerable<CpkSpec> specs, string? tocBackupDir)
     {
         var index = new GameAssetIndex();
-        string dataPs4 = GameSpec.GetDataPs4Dir(gameFolder);
-        if (!Directory.Exists(dataPs4)) return index;
+        if (!Directory.Exists(dataDir)) return index;
 
-        foreach (var spec in GameSpec.Cpks)
+        foreach (var spec in specs)
         {
-            string cpkPath = Path.Combine(dataPs4, spec.FileName);
+            string cpkPath = Path.Combine(dataDir, spec.FileName);
             if (!File.Exists(cpkPath)) continue;
 
             // Prefer vanilla TOC backup if it exists so masked entries still resolve to their original vanilla names!
             byte[]? tocOverride = null;
-            string backupPath = Path.Combine(tocBackupDir, spec.FileName + ".toc.bak");
-            if (File.Exists(backupPath))
+            string? backupPath = tocBackupDir == null ? null : Path.Combine(tocBackupDir, spec.FileName + ".toc.bak");
+            if (backupPath != null && File.Exists(backupPath))
             {
                 tocOverride = File.ReadAllBytes(backupPath);
             }
@@ -146,6 +150,10 @@ public sealed class GameAssetIndex
             "CUSA01593/data/PS4/",
             "data/PS4/",
             "PS4/",
+            "PS3_GAME/USRDIR/data/PS3/",
+            "USRDIR/data/PS3/",
+            "data/PS3/",
+            "PS3/",
             "files/",
             "assets/",
         };

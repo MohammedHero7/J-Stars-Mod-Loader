@@ -48,6 +48,41 @@ public sealed class ModManifest
     // Backward-compatible legacy alias
     [JsonPropertyName("image")]
     public string Image { get; set; } = "";
+
+    /// <summary>"ps3" for a mod made for (or converted to) the PS3 port; empty = PS4 / unknown.</summary>
+    [JsonPropertyName("platform")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public string Platform { get; set; } = "";
+
+    /// <summary>An Add-on Character's name in the game's menus (PS3 port); empty = the mod's name without " (...)" parts.</summary>
+    [JsonPropertyName("display_name")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public string DisplayName { get; set; } = "";
+
+    /// <summary>A "map" mod that holds several add-on stages lists them here, each with its own folder inside the mod; empty = the mod is one stage.</summary>
+    [JsonPropertyName("maps")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<ModMapInfo>? Maps { get; set; }
+}
+
+/// <summary>One stage of a mod that holds several: its files sit in <see cref="Folder"/>, laid out as in a single-stage mod.</summary>
+public sealed class ModMapInfo
+{
+    [JsonPropertyName("id")]
+    public string Id { get; set; } = "";
+
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = "";
+
+    [JsonPropertyName("folder")]
+    public string Folder { get; set; } = "";
+
+    [JsonPropertyName("base_map_id")]
+    public int BaseMapId { get; set; } = 0;
+
+    /// <summary>The folder as a "path/" prefix with forward slashes ("" when it is missing).</summary>
+    [JsonIgnore]
+    public string Prefix => Folder.Replace('\\', '/').Trim('/') is { Length: > 0 } f ? f + "/" : "";
 }
 
 public sealed class ModFileMapping
@@ -151,8 +186,38 @@ public sealed class ModEntry : INotifyPropertyChanged
     public bool IsAddonCharacter => ModType == "character";
     public bool IsAddonMap => ModType == "map";
     public bool IsAddon => IsAddonCharacter || IsAddonMap;
+    public bool HasSeveralMaps => IsAddonMap && Manifest.Maps is { Count: > 0 };
+    /// <summary>How many stages this mod adds to Stage Select.</summary>
+    public int MapCount => HasSeveralMaps ? Manifest.Maps!.Count : IsAddonMap ? 1 : 0;
+
+    /// <summary>The mod itself, or one entry per stage when it holds several (each then deploys like a single-stage mod).</summary>
+    public IEnumerable<ModEntry> Stages()
+    {
+        if (!HasSeveralMaps) { yield return this; yield break; }
+        foreach (var map in Manifest.Maps!)
+        {
+            string mapId = string.IsNullOrWhiteSpace(map.Id) ? map.Folder.Replace('\\', '/').Trim('/') : map.Id;
+            string mapName = string.IsNullOrWhiteSpace(map.Name) ? mapId : map.Name;
+            yield return new ModEntry
+            {
+                FolderName = $"{FolderName}/{mapId}",
+                FolderPath = FolderPath,
+                Manifest = new ModManifest
+                {
+                    Id = $"{Id}-{mapId}", Name = mapName, Version = Version, Author = Author, Category = Category, Description = Description,
+                    ModType = "map", BaseMapId = map.BaseMapId, Platform = Manifest.Platform, DisplayName = mapName,
+                },
+                Files = map.Prefix.Length == 0 ? new List<ModFileMapping>()
+                    : Files.Where(f => f.SourceRelativePath.StartsWith(map.Prefix, StringComparison.OrdinalIgnoreCase)).ToList(),
+                IsEnabled = IsEnabled,
+                Priority = Priority,
+            };
+        }
+    }
     public string BadgeText => IsAddonCharacter
         ? $"+ Fighter ({GameSpec.GetFighterName(Manifest.BaseCharacterId)})"
+        : HasSeveralMaps
+            ? $"+ {MapCount} Maps"
         : IsAddonMap
             ? $"+ Map ({GameSpec.GetStageName(Manifest.BaseMapId)})"
             : Category;
@@ -230,6 +295,14 @@ public sealed class LoaderConfig
 
     [JsonPropertyName("launcher_exe")]
     public string LauncherExe { get; set; } = "";
+
+    /// <summary>"ps4" (CUSA01593 + J-Project Re:+, default) or "ps3" (the JSP Fan Revival PS3 port).</summary>
+    [JsonPropertyName("target")]
+    public string Target { get; set; } = GameTargets.Ps4;
+
+    /// <summary>The PS3 port install folder (holds jsp-launcher.exe, jsp-install.ini, mods.txt and mods\).</summary>
+    [JsonPropertyName("ps3_port_folder")]
+    public string Ps3PortFolder { get; set; } = "";
 
     [JsonPropertyName("use_hardlinks")]
     public bool UseHardlinks { get; set; } = true;

@@ -1,0 +1,1148 @@
+diff --git a/port/jsp_mods_core.h b/port/jsp_mods_core.h
+index 9bc1984..517edf0 100644
+--- a/port/jsp_mods_core.h
++++ b/port/jsp_mods_core.h
+@@ -16,6 +16,10 @@
+ //      original file. A replacement is written IN PLACE over its entry's own 2048-aligned slot: the archive keeps its size and layout
+ //      (GMOD R6: the game reacts to the archive's size or end layout; an archive that grew left the boot black even with unchanged
+ //      bytes). A replacement larger than its slot is refused for now (the appended layout is not proven in a game).
++//      ENHANCEMENT (J-Stars Mod Loader, "grown archives", US 1.00 only, Options::allow_append): the black boot was the image's own archive
++//      size table (0x0094FCB0: name pointer, u64 size, u32 file count per archive, checked like the PS4 build's). With that row set to the virtual size
++//      (jsp_mods_cpksize.cpp) a replacement larger than its slot is appended after the archive's end (2048-aligned), its row's FileOffset
++//      pointing there; the old slot keeps the original bytes. A stat by path of the archive reports the virtual size too (jsp_mods.cpp).
+ //   6. Class: an entry is cosmetic only under the allow-list (game/logo/, movie/, and songs: sound/<LANG>/BGM_*; 2026-11-24: voices and
+ //      other sound files are gameplay); every other path is gameplay. The manifest's
+ //      "gameplay": true can raise a mod's class, never lower it.
+@@ -55,6 +59,7 @@
+ #include "jsp_session_digest.h"   // jpsm::Sha256, jpsm::Digest (pure)
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cstdarg>
+ #include <cstdint>
+ #include <cstdio>
+@@ -381,10 +386,19 @@ struct Interface { std::string name; int version; };
+ // What this build supports. Round 1: cpk-entry 1 only ("balance" joins with its applier, step R8).
+ inline const std::vector<Interface>& supported_interfaces()
+ {
+-    static const std::vector<Interface> k = { { "cpk-entry", 1 }, { "roster", 2 }, { "loose-file", 1 } };
++    static const std::vector<Interface> k = { { "cpk-entry", 1 }, { "roster", 2 }, { "loose-file", 1 }, { "addon-map", 1 } };
+     return k;
+ }
+-struct OverrideSpec { std::string entry, alias, file, sha256; bool derived = false; };   // derived: bytes taken from the game or a third party (a "file" source only)
++struct OverrideSpec { std::string entry, alias, file, sha256; bool derived = false; };
++// ENHANCEMENT (J-Stars Mod Loader, interface "addon-map" 1): an added stage, the PS4 Mod Loader's "Add-on Map". It is chosen in the stage
++// select carousel after the stock stages (jsp_roster.cpp), the game is given its base stage's id, and while it is the chosen stage the base
++// stage's entries it lists ("files": the stage's packs, its battle UI, its loading image) are served with its bytes instead of the disc's
++// (a "switch" region per entry, sized for the largest of the versions: see build_plan). Its name is row name_row of the stage name table
++// (K_MapName_<LANG>, rows 13+ written by the Mod Loader). US 1.00 only, with grown archives.
++struct AddonMapSpec { int base = -1, name_row = -1, preview = -1; std::vector<OverrideSpec> files; };   // preview: 0/1, the stage select's unused region previews (jsp_roster.cpp)
++constexpr int kStockStages = 12;   // stage ids 0..11 (12 is the "?" random entry of the carousel)
++// The add-on stage the guest has chosen (index in ModSet::addon_maps, -1 = the disc's stages), read by every switch region.
++inline std::atomic<int>& addon_map_selector() { static std::atomic<int> s{ -1 }; return s; }   // derived: bytes taken from the game or a third party (a "file" source only)
+ // ENHANCEMENT (roster): one added fighter. id 0..63 (the save's "owned" field covers ids 0..63: word id/32 of three words at save +0x29A9C,
+ // the third also holds the supports 200..231 as id-136, jsp_unlock.cpp); after: the id it goes behind in the list (-1 = before the first
+ // support, id >= 200); logo_as: a stock fighter id whose intro series logo this fighter shows (the switch @0x00127A94 is run with that id
+@@ -526,29 +540,50 @@ inline int card_donor_for(const std::vector<RosterFighter>& add, int id)
+ // "_rgb8_256_chara_ico_NNN.png" (3 digits, then the terminator) and NNN is one of the n added ids, the digits become the donor's and
+ // st remembers where and what; returns true then. The string is read one byte at a time up to the first difference, so a short or foreign
+ // buffer is never read past its end. card_redirect_leave puts the digits back.
+-struct CardRedirect { uint32_t at = 0; uint8_t old[3] = {}; };
++// ENHANCEMENT (J-Stars Mod Loader, "card_as" for every per-fighter texture): besides the select card, the game looks up other textures by
++// a name it builds from the fighter id (the hover name plate, logos, card effects, icons; the formats are strings of the US 1.00 image). An
++// added id has blank stubs for those, so each listed name of an added id is redirected to the donor's the same way. Only these exact forms:
++// <prefix><3 digits><suffix> with a prefix and suffix from the tables below, then the terminator.
++// Only the select card: an add-on's other per-fighter packs keep the added id in their texture names (the Mod Loader builds them that way),
++// so a redirect of those names would miss. The table form stays for a later name that is looked up by name and has no per-id pack.
++constexpr const char* kIdNamePrefixes[] = { "_rgb8_256_chara_ico_" };
++constexpr const char* kIdNameSuffixes[] = { ".png" };
++struct CardRedirect { uint32_t at = 0; uint8_t old[3] = {}; };   // at: the address of the three digits
++// The id named by the string at p in one of the forms above, its digits' address in *digits; -1 when it is none. Reads at most 64 bytes.
++template <class R>
++inline int id_name_at(R rd, uint32_t p, uint32_t* digits)
++{
++    char b[65]; size_t n = 0;
++    for (; n < 64; ++n) { b[n] = (char)rd(p + (uint32_t)n); if (!b[n]) break; }
++    if (n == 64) return -1;
++    b[n] = 0;
++    for (const char* pre : kIdNamePrefixes) {
++        const size_t pl = std::strlen(pre);
++        if (n < pl + 3 || std::memcmp(b, pre, pl) != 0) continue;
++        if (b[pl] < '0' || b[pl] > '9' || b[pl + 1] < '0' || b[pl + 1] > '9' || b[pl + 2] < '0' || b[pl + 2] > '9') continue;
++        for (const char* suf : kIdNameSuffixes)
++            if (std::strcmp(b + pl + 3, suf) == 0) { *digits = p + (uint32_t)pl; return (b[pl] - '0') * 100 + (b[pl + 1] - '0') * 10 + (b[pl + 2] - '0'); }
++    }
++    return -1;
++}
++// card_redirect_enter(rd, wr, p, ids, donors, n, st): when the string at p is one of those names and its id is one of the n added ids, the
++// digits become the donor's and st remembers where and what; returns true then. card_redirect_leave puts the digits back.
+ template <class R, class W>
+ inline bool card_redirect_enter(R rd, W wr, uint32_t p, const int* ids, const int* donors, int n, CardRedirect& st)
+ {
+     st.at = 0;
+     if (n <= 0) return false;
+-    const size_t pl = std::strlen(kCardPrefix), sl = std::strlen(kCardSuffix);
+-    for (size_t i = 0; i < pl; ++i) if (rd(p + (uint32_t)i) != (uint8_t)kCardPrefix[i]) return false;
+-    int id = 0;
+-    for (size_t i = 0; i < 3; ++i) {
+-        const uint8_t d = rd(p + (uint32_t)(pl + i));
+-        if (d < '0' || d > '9') return false;
+-        id = id * 10 + (d - '0');
+-    }
+-    for (size_t i = 0; i <= sl; ++i) if (rd(p + (uint32_t)(pl + 3 + i)) != (uint8_t)kCardSuffix[i]) return false;   // the suffix, then the NUL (kCardSuffix[sl])
++    uint32_t dg = 0;
++    const int id = id_name_at(rd, p, &dg);
++    if (id < 0) return false;
+     for (int i = 0; i < n; ++i) {
+         if (ids[i] != id || donors[i] < 0 || donors[i] > 999) continue;
+-        for (uint32_t k = 0; k < 3; ++k) st.old[k] = rd(p + (uint32_t)pl + k);
++        for (uint32_t k = 0; k < 3; ++k) st.old[k] = rd(dg + k);
+         const int d = donors[i];
+-        wr(p + (uint32_t)pl, (uint8_t)('0' + (d / 100) % 10));
+-        wr(p + (uint32_t)pl + 1, (uint8_t)('0' + (d / 10) % 10));
+-        wr(p + (uint32_t)pl + 2, (uint8_t)('0' + d % 10));
+-        st.at = p;
++        wr(dg, (uint8_t)('0' + (d / 100) % 10));
++        wr(dg + 1, (uint8_t)('0' + (d / 10) % 10));
++        wr(dg + 2, (uint8_t)('0' + d % 10));
++        st.at = dg;
+         return true;
+     }
+     return false;
+@@ -557,8 +592,7 @@ template <class W>
+ inline void card_redirect_leave(W wr, CardRedirect& st)
+ {
+     if (!st.at) return;
+-    const uint32_t pl = (uint32_t)std::strlen(kCardPrefix);
+-    for (uint32_t k = 0; k < 3; ++k) wr(st.at + pl + k, st.old[k]);
++    for (uint32_t k = 0; k < 3; ++k) wr(st.at + k, st.old[k]);
+     st.at = 0;
+ }
+ struct Manifest {
+@@ -573,6 +607,7 @@ struct Manifest {
+     std::vector<RosterFighter> roster;
+     std::vector<LooseSpec> loose;                          // ENHANCEMENT (loose-file)
+     std::vector<std::vector<std::string>> loose_groups;    // groups whose members are loose paths
++    AddonMapSpec addon_map;                                // ENHANCEMENT (addon-map): base < 0 = none
+ };
+ 
+ // True when any "file" source of the manifest (a cpk-entry override or a loose file) is marked derived: such a mod can be verified but is never
+@@ -757,6 +792,45 @@ inline bool parse_manifest(const std::string& text, const std::string& folder_id
+             (kind == 1 ? m.loose_groups : m.groups).push_back(std::move(one));
+         }
+     }
++    if ((v = j.get("addon_map"))) {   // ENHANCEMENT (addon-map)
++        const bool decl = std::find_if(m.interfaces.begin(), m.interfaces.end(), [](const Interface& i) { return i.name == "addon-map"; }) != m.interfaces.end();
++        if (!decl) { err = "mod.json: \"addon_map\" needs interface \"addon-map\""; return false; }
++        if (title_id != kRosterTitle || std::find(m.title_ids.begin(), m.title_ids.end(), std::string(kRosterTitle)) == m.title_ids.end()) {
++            err = std::string("mod.json: an addon-map mod needs game.title_ids to name ") + kRosterTitle + " and runs only on that build";
++            return false;
++        }
++        if (v->type != Json::Obj) { err = "mod.json: \"addon_map\" must be an object"; return false; }
++        for (const std::string& k : v->keys) if (k != "base" && k != "name_row" && k != "preview" && k != "files") { err = "mod.json: addon_map: unknown key \"" + k + "\""; return false; }
++        if (const Json* pv = v->get("preview")) {
++            if (pv->type != Json::Int || pv->i < 0 || pv->i > 1) { err = "mod.json: addon_map \"preview\" must be 0 or 1"; return false; }
++            m.addon_map.preview = int(pv->i);
++        }
++        const Json* b = v->get("base");
++        if (!b || b->type != Json::Int || b->i < 0 || b->i >= kStockStages) { err = fmt("mod.json: addon_map \"base\" must be a stock stage id 0..%d", kStockStages - 1); return false; }
++        m.addon_map.base = int(b->i);
++        if (const Json* r = v->get("name_row")) {
++            if (r->type != Json::Int || r->i < 13 || r->i > 255) { err = "mod.json: addon_map \"name_row\" must be 13..255"; return false; }
++            m.addon_map.name_row = int(r->i);
++        }
++        const Json* fl = v->get("files");
++        if (!fl || fl->type != Json::Arr || fl->arr.empty() || fl->arr.size() > 32) { err = "mod.json: addon_map \"files\" must be an array of 1 to 32 files"; return false; }
++        std::set<std::string> seen;
++        for (const Json& o : fl->arr) {
++            if (o.type != Json::Obj) { err = "mod.json: an addon_map file is not an object"; return false; }
++            for (const std::string& k : o.keys) if (k != "entry" && k != "file" && k != "sha256") { err = "mod.json: addon_map file: unknown key \"" + k + "\""; return false; }
++            OverrideSpec s;
++            const Json* e = o.get("entry"); const Json* f = o.get("file"); const Json* h = o.get("sha256");
++            if (!e || e->type != Json::Str || !valid_rel_path(e->s) || archive_of(e->s).empty()) { err = "mod.json: an addon_map file has no valid \"entry\""; return false; }
++            s.entry = e->s;
++            if (!seen.insert(s.entry).second) { err = "addon_map entry " + s.entry + " is listed twice"; return false; }
++            if (!f || f->type != Json::Str || !valid_rel_path(f->s)) { err = "addon_map entry " + s.entry + ": bad \"file\" path"; return false; }
++            s.file = f->s;
++            if (!h || h->type != Json::Str || h->s.size() != 64) { err = "addon_map entry " + s.entry + ": \"file\" needs a 64-digit \"sha256\""; return false; }
++            s.sha256 = lower(h->s);
++            for (char c : s.sha256) if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) { err = "addon_map entry " + s.entry + ": \"sha256\" is not hex"; return false; }
++            m.addon_map.files.push_back(std::move(s));
++        }
++    }
+     if ((v = j.get("roster"))) {
+         const bool decl = std::find_if(m.interfaces.begin(), m.interfaces.end(), [](const Interface& i) { return i.name == "roster"; }) != m.interfaces.end();
+         if (!decl) { err = "mod.json: \"roster\" needs interface \"roster\""; return false; }
+@@ -1024,17 +1098,38 @@ inline Archive load_archive(Io& io, const std::string& base)
+ 
+ // ---- the virtual file of one archive ---------------------------------------------------------------------------------------------
+ struct Segment {
+-    enum Kind { Original, Memory, ModFile, Zero } kind;
++    enum Kind { Original, Memory, ModFile, Zero, Switch } kind;
+     uint64_t virt, len;
+     uint64_t src;      // Original: offset in the archive; ModFile: offset in the file; Memory: offset in Plan::toc
+     std::string rel;   // ModFile: path relative to the mods folder
++    // ENHANCEMENT (addon-map) Switch: the region shows one of `alts` (each from its own offset 0, zeros after its length): the one whose
++    // `alt_ids` entry is addon_map_selector(), else alts[0] (the disc's bytes, or a replacement mod's)
++    std::vector<Segment> alts;
++    std::vector<int> alt_ids;
+ };
+ struct PlannedOverride {
+     std::string entry, mod_id, source;   // source: "files/..." or the alias donor entry
+     bool alias = false;
++    bool appended = false;   // ENHANCEMENT (grown archives): served after the archive's end
+     uint64_t orig_len = 0, len = 0, virt = 0;
+ };
+ struct Plan {
++    // ENHANCEMENT (addon-map): k bytes of a Switch region from `in`
++    size_t read_switch(Io& io, const Segment& sw, uint64_t in, uint8_t* d, size_t k) const
++    {
++        const int sel = addon_map_selector().load(std::memory_order_relaxed);
++        size_t ai = 0;
++        for (size_t i = 0; i < sw.alt_ids.size(); ++i) if (sw.alt_ids[i] == sel) ai = i;
++        const Segment& a = sw.alts[ai];
++        size_t got = 0;
++        if (in < a.len) {
++            const size_t m = size_t(std::min<uint64_t>(k, a.len - in));
++            got = a.kind == Segment::ModFile ? io.mod_read(a.rel, a.src + in, d, m) : io.archive_read(archive, a.src + in, d, m);
++            if (got < m) return got;
++        }
++        if (got < k) memset(d + got, 0, k - got);
++        return k;
++    }
+     std::string archive;
+     uint64_t orig_size = 0, virt_size = 0, toc_offset = 0, utf_abs = 0;
+     Digest prefix{};
+@@ -1061,6 +1156,7 @@ struct Plan {
+             case Segment::ModFile: got = io.mod_read(it->rel, it->src + in, d + done, k); break;
+             case Segment::Memory: memcpy(d + done, toc.data() + it->src + in, k); got = k; break;
+             case Segment::Zero: memset(d + done, 0, k); got = k; break;
++            case Segment::Switch: got = read_switch(io, *it, in, d + done, k); break;
+             }
+             done += got;
+             if (got < k) break;
+@@ -1127,6 +1223,7 @@ struct ResolvedOverride {
+     uint64_t src = 0;      // alias: offset of the donor's bytes in the archive
+     Digest content{};      // SHA-256 of the bytes served (for an alias, the donor's)
+     bool served = false;   // after conflicts
++    bool append = false;   // ENHANCEMENT (grown archives): larger than its slot, served after the archive's end
+ };
+ struct ResolvedLoose {
+     LooseSpec spec;
+@@ -1147,12 +1244,14 @@ struct ModState {
+     Manifest m;
+     std::vector<ResolvedOverride> ovr;
+     std::vector<ResolvedLoose> loose;
++    std::vector<ResolvedOverride> addon;   // ENHANCEMENT (addon-map): the add-on stage's files
+ };
+ struct Options {
+     std::string list_name = "mods.txt";   // for the log line only
+     std::string title_id;                 // e.g. "BLUS31519"; empty = do not check game.title_ids
+     std::string eboot_id;                 // region and version as the port detects it (digest input)
+     std::vector<Interface> supported = supported_interfaces();
++    bool allow_append = false;   // ENHANCEMENT (grown archives): the caller can set the image's archive size table (US 1.00)
+ };
+ // ENHANCEMENT (loose-file): what the game finds at a path that is in no CPK. Keyed by the lower-case path relative to data/PS3.
+ struct LooseServed {
+@@ -1167,6 +1266,8 @@ struct ModSet {
+     std::map<std::string, LooseServed> loose;
+     std::map<std::string, Plan> plans;   // by archive basename
+     std::vector<RosterFighter> roster;   // every applied mod's added fighters, load order (build_roster_list gives the list)
++    struct AddonMap { std::string mod_id; int base = -1, name_row = -1, preview = -1; };
++    std::vector<AddonMap> addon_maps;    // ENHANCEMENT (addon-map): the applied add-on stages, load order (the selector's index)
+     DigestKind digest_kind = DigestKind::None;
+     Digest digest{};
+     std::vector<std::string> log;
+@@ -1204,7 +1305,7 @@ inline bool fits_in_place(const Archive& a, const TocRow& row, uint64_t len)
+ }
+ 
+ // Resolve one mod's overrides against the archives (rows, donors, files, hashes). false + reason = refuse the mod.
+-inline bool resolve_mod(Io& io, ModState& st, std::map<std::string, Archive>& archives, std::string& err)
++inline bool resolve_mod(Io& io, ModState& st, std::map<std::string, Archive>& archives, std::string& err, bool allow_append = false)
+ {
+     for (const OverrideSpec& s : st.m.overrides) {
+         ResolvedOverride r;
+@@ -1251,7 +1352,9 @@ inline bool resolve_mod(Io& io, ModState& st, std::map<std::string, Archive>& ar
+         }
+         if (r.len == 0) { err = "entry " + s.entry + ": the replacement is empty"; return false; }
+         if (r.len > 0xFFFFFFFFull) { err = "entry " + s.entry + ": the replacement is 4 GiB or more"; return false; }
+-        if (!fits_in_place(a, a.rows[row->second], r.len)) {
++        if (!fits_in_place(a, a.rows[row->second], r.len) && allow_append) {
++            r.append = true;   // ENHANCEMENT (grown archives): served after the archive's end
++        } else if (!fits_in_place(a, a.rows[row->second], r.len)) {
+             const uint64_t slot = slot_of(a.rows[row->second]);
+             err = "entry " + s.entry + ": the replacement is " + std::to_string(r.len) + " B, but its slot in " + r.archive + " is " + std::to_string(slot) +
+                   " B (the entry's size rounded up to 2048; a zero-size row has no slot, and rows that share an offset have none either): " +
+@@ -1314,6 +1417,36 @@ inline bool resolve_loose(Io& io, ModState& st, std::map<std::string, Archive>&
+ }
+ 
+ // Put `ov` over [ov.virt, ov.virt + ov.len) of a segment list that covers the virtual file without gaps (splits what it overlaps).
++// ENHANCEMENT (addon-map): resolve the add-on stage's files (rows, files, hashes). false + reason = refuse the mod.
++inline bool resolve_addon(Io& io, ModState& st, std::map<std::string, Archive>& archives, std::string& err, bool allow_append)
++{
++    if (st.m.addon_map.base < 0) return true;
++    if (!allow_append) { err = "addon_map: this build cannot grow archives (US 1.00 with the grown-archives patch only)"; return false; }
++    for (const OverrideSpec& s : st.m.addon_map.files) {
++        ResolvedOverride r;
++        r.spec = s;
++        r.archive = archive_of(s.entry);
++        auto ai = archives.find(r.archive);
++        if (ai == archives.end()) ai = archives.emplace(r.archive, load_archive(io, r.archive)).first;
++        const Archive& a = ai->second;
++        if (!a.ok) { err = a.err; return false; }
++        const auto row = a.index.find(s.entry);
++        if (row == a.index.end()) { err = "addon_map entry " + s.entry + " is not in " + r.archive; return false; }
++        const TocRow& tr = a.rows[row->second];
++        if (tr.size != tr.extract) { err = "addon_map entry " + s.entry + " is CRI-compressed (not supported)"; return false; }
++        r.orig_len = tr.size;
++        const std::string rel = st.id + "/" + s.file;
++        if (!io.mod_size(rel, r.len)) { err = "addon_map entry " + s.entry + ": file " + s.file + " is missing"; return false; }
++        if (r.len == 0 || r.len > 0xFFFFFFFFull) { err = "addon_map entry " + s.entry + ": bad file size"; return false; }
++        if (!hash_source(io, false, rel, 0, r.len, r.content)) { err = "addon_map entry " + s.entry + ": cannot read " + s.file; return false; }
++        if (hex(r.content) != s.sha256) { err = "addon_map entry " + s.entry + ": " + s.file + " does not match its sha256"; return false; }
++        r.served = true;
++        r.append = true;
++        st.addon.push_back(std::move(r));
++    }
++    return true;
++}
++
+ inline void overlay_segment(std::vector<Segment>& segs, const Segment& ov)
+ {
+     std::vector<Segment> out;
+@@ -1342,7 +1475,8 @@ inline void overlay_segment(std::vector<Segment>& segs, const Segment& ov)
+ 
+ // Every served override is in place (resolve_mod refused the ones that do not fit): the TOC rows get the new FileSize and ExtractSize, the
+ // data goes over the entry's slot, the rest of the slot reads as zeros, and the archive keeps its size.
+-inline Plan build_plan(const Archive& a, const std::vector<std::pair<const ModState*, const ResolvedOverride*>>& served)
++using SwitchList = std::map<std::string, std::vector<std::pair<int, std::pair<const ModState*, const ResolvedOverride*>>>>;   // entry -> (add-on index, file)
++inline Plan build_plan(const Archive& a, const std::vector<std::pair<const ModState*, const ResolvedOverride*>>& served, const SwitchList& switches = SwitchList())
+ {
+     Plan p;
+     p.archive = a.base;
+@@ -1354,30 +1488,83 @@ inline Plan build_plan(const Archive& a, const std::vector<std::pair<const ModSt
+     p.toc = a.toc.b;   // unmasked copy
+     std::vector<std::pair<const ModState*, const ResolvedOverride*>> order = served;
+     std::sort(order.begin(), order.end(), [](const auto& x, const auto& y) { return x.second->spec.entry < y.second->spec.entry; });
+-    std::vector<Segment> over;
++    std::vector<Segment> over, tail;   // tail: ENHANCEMENT (grown archives), the appended replacements after the archive's end
++    uint64_t end = a.file_size;
+     for (const auto& [ms, r] : order) {
+         const TocRow& row = a.rows[a.index.at(r->spec.entry)];
+-        const uint64_t virt = a.toc_offset + row.offset, slot = slot_of(row);
+-        over.push_back(r->spec.alias.empty() ? Segment{ Segment::ModFile, virt, r->len, 0, ms->id + "/" + r->spec.file }
+-                                             : Segment{ Segment::Original, virt, r->len, r->src, "" });
+-        if (r->len < slot) over.push_back({ Segment::Zero, virt + r->len, slot - r->len, 0, "" });
++        uint64_t virt = a.toc_offset + row.offset;
++        const uint64_t slot = slot_of(row);
++        Segment data = r->spec.alias.empty() ? Segment{ Segment::ModFile, 0, r->len, 0, ms->id + "/" + r->spec.file }
++                                             : Segment{ Segment::Original, 0, r->len, r->src, "" };
++        if (r->append) {   // 2048-aligned after the end; the row's FileOffset (relative to the TOC) points there, the old slot is left as it was
++            virt = align_up(end);
++            if (virt > end) tail.push_back({ Segment::Zero, end, virt - end, 0, "" });
++            data.virt = virt;
++            tail.push_back(data);
++            end = virt + r->len;
++            put_be64(&p.toc[row.pos_offset], virt - a.toc_offset);
++        } else {
++            data.virt = virt;
++            over.push_back(data);
++            if (r->len < slot) over.push_back({ Segment::Zero, virt + r->len, slot - r->len, 0, "" });
++        }
+         put_be32(&p.toc[row.pos_size], uint32_t(r->len));
+         put_be32(&p.toc[row.pos_extract], uint32_t(r->len));
+         PlannedOverride po;
+         po.entry = r->spec.entry;
+         po.mod_id = ms->id;
+         po.alias = !r->spec.alias.empty();
++        po.appended = r->append;
+         po.source = po.alias ? r->spec.alias : r->spec.file;
+         po.orig_len = r->orig_len;
+         po.len = r->len;
+         po.virt = virt;
+         p.overrides.push_back(po);
+     }
++    // ENHANCEMENT (addon-map): one region per switched entry after the end, the row pointing there with the largest version's size.
++    for (const auto& [entry, list] : switches) {
++        const TocRow& row = a.rows[a.index.at(entry)];
++        Segment base{ Segment::Original, 0, row.size, a.toc_offset + row.offset, "" };
++        for (const auto& [ms, r] : order)
++            if (r->spec.entry == entry)
++                base = r->spec.alias.empty() ? Segment{ Segment::ModFile, 0, r->len, 0, ms->id + "/" + r->spec.file } : Segment{ Segment::Original, 0, r->len, r->src, "" };
++        uint64_t len = base.len;
++        for (const auto& [k, f] : list) len = std::max<uint64_t>(len, f.second->len);
++        const uint64_t virt = align_up(end);
++        if (virt > end) tail.push_back({ Segment::Zero, end, virt - end, 0, "" });
++        Segment sw{ Segment::Switch, virt, len, 0, "" };
++        sw.alts.push_back(base);
++        sw.alt_ids.push_back(-1);
++        for (const auto& [k, f] : list) {
++            sw.alts.push_back(Segment{ Segment::ModFile, 0, f.second->len, 0, f.first->id + "/" + f.second->spec.file });
++            sw.alt_ids.push_back(k);
++        }
++        tail.push_back(sw);
++        end = virt + len;
++        put_be64(&p.toc[row.pos_offset], virt - a.toc_offset);
++        put_be32(&p.toc[row.pos_size], uint32_t(len));
++        put_be32(&p.toc[row.pos_extract], uint32_t(len));
++        PlannedOverride po;
++        po.entry = entry;
++        po.mod_id = "addon-map";
++        po.source = fmt("switch of %llu version(s)", (unsigned long long)sw.alts.size());
++        po.appended = true;
++        po.orig_len = row.size;
++        po.len = len;
++        po.virt = virt;
++        p.overrides.push_back(po);
++    }
++    if (end > a.file_size && align_up(end) > end) {   // a grown archive ends on a 2048 boundary (CRI reads in 2048 B units)
++        tail.push_back({ Segment::Zero, end, align_up(end) - end, 0, "" });
++        end = align_up(end);
++    }
++    p.virt_size = end;
+     if (a.toc.masked) mask(p.toc.data(), p.toc.size());
+     p.segs.push_back({ Segment::Original, 0, a.utf_abs, 0, "" });
+     p.segs.push_back({ Segment::Memory, a.utf_abs, a.utf_len, 0, "" });
+     if (a.file_size > a.utf_abs + a.utf_len)
+         p.segs.push_back({ Segment::Original, a.utf_abs + a.utf_len, a.file_size - (a.utf_abs + a.utf_len), a.utf_abs + a.utf_len, "" });
++    for (const Segment& g : tail) p.segs.push_back(g);
+     for (const Segment& g : over) overlay_segment(p.segs, g);
+     return p;
+ }
+@@ -1412,7 +1599,8 @@ inline ModSet load_mod_set(Io& io, const std::string& list_text, const Options&
+                 text.resize(size_t(sz));
+                 if (io.mod_read(rel, 0, text.data(), text.size()) != text.size()) err = "cannot read mod.json";
+                 else if ((st.manifest_ok = parse_manifest(text, e.id, opt.supported, opt.title_id, st.m, err)) &&
+-                         resolve_mod(io, st, archives, err) && resolve_loose(io, st, archives, err) && check_roster(st.m, roster_ids, err))
++                         resolve_mod(io, st, archives, err, opt.allow_append) && resolve_loose(io, st, archives, err) &&
++                         resolve_addon(io, st, archives, err, opt.allow_append) && check_roster(st.m, roster_ids, err))
+                     st.loaded = true;
+             }
+         }
+@@ -1530,18 +1718,33 @@ inline ModSet load_mod_set(Io& io, const std::string& list_text, const Options&
+             }
+             log.push_back(fmt("[mods] %s: roster adds %llu fighter(s): %s", st.id.c_str(), (unsigned long long)st.m.roster.size(), ids.c_str()));
+         }
++        if (st.m.addon_map.base >= 0 && !st.addon.empty()) {   // ENHANCEMENT (addon-map)
++            st.applied = true;
++            set.addon_maps.push_back({ st.id, st.m.addon_map.base, st.m.addon_map.name_row, st.m.addon_map.preview });
++            log.push_back(fmt("[mods] %s: add-on stage %llu on stage %d (name row %d), %llu file(s)", st.id.c_str(), (unsigned long long)set.addon_maps.size() - 1,
++                              st.m.addon_map.base, st.m.addon_map.name_row, (unsigned long long)st.addon.size()));
++        }
+     }
+ 
+     // Plans, one per archive with served overrides.
+     std::map<std::string, std::vector<std::pair<const ModState*, const ResolvedOverride*>>> per;
+     for (const ModState& st : set.mods)
+         for (const auto& r : st.ovr) if (r.served) per[r.archive].push_back({ &st, &r });
++    std::map<std::string, SwitchList> sws;   // ENHANCEMENT (addon-map): per archive, the switched entries
++    for (size_t k = 0; k < set.addon_maps.size(); ++k)
++        for (const ModState& st : set.mods)
++            if (st.id == set.addon_maps[k].mod_id)
++                for (const auto& r : st.addon) { sws[r.archive][r.spec.entry].push_back({ int(k), { &st, &r } }); per[r.archive]; }
+     for (const auto& kv : per) {
+-        Plan p = build_plan(archives.at(kv.first), kv.second);
++        const auto sw = sws.find(kv.first);
++        Plan p = build_plan(archives.at(kv.first), kv.second, sw == sws.end() ? SwitchList() : sw->second);
+         for (const auto& o : p.overrides)
+-            log.push_back(fmt("[mods] override %s %s <- %s %s (%llu -> %llu B, virtual 0x%llX)", p.archive.c_str(), o.entry.c_str(),
++            log.push_back(fmt("[mods] override %s %s <- %s %s (%llu -> %llu B, virtual 0x%llX%s)", p.archive.c_str(), o.entry.c_str(),
+                               o.alias ? "alias" : o.mod_id.c_str(), o.source.c_str(), (unsigned long long)o.orig_len,
+-                              (unsigned long long)o.len, (unsigned long long)o.virt));
++                              (unsigned long long)o.len, (unsigned long long)o.virt, o.appended ? ", appended: the archive grows" : ""));
++        if (p.virt_size != p.orig_size)
++            log.push_back(fmt("[mods] grow %s: %llu -> %llu B (larger replacements after the end)", p.archive.c_str(),
++                              (unsigned long long)p.orig_size, (unsigned long long)p.virt_size));
+         set.plans.emplace(kv.first, std::move(p));
+     }
+ 
+@@ -1560,6 +1763,7 @@ inline ModSet load_mod_set(Io& io, const std::string& list_text, const Options&
+         for (const auto& r : st.loose)
+             if (r.served) l += "loose " + lower(r.spec.path) + " " + hex(r.content) + "\n";
+         for (const RosterFighter& f : st.m.roster) l += fmt("roster %d after %d logo %d owned %d\n", f.id, f.after, f.logo_as, f.owned ? 1 : 0);
++        for (const auto& r : st.addon) l += fmt("addon-map %d ", st.m.addon_map.base) + r.spec.entry + " " + hex(r.content) + "\n";
+         h.update((const uint8_t*)l.data(), l.size());
+     }
+     if (refused_gameplay) {
+diff --git a/port/jsp_mods.cpp b/port/jsp_mods.cpp
+index a1e8971..7e5e9c1 100644
+--- a/port/jsp_mods.cpp
++++ b/port/jsp_mods.cpp
+@@ -62,6 +62,8 @@
+ #endif
+ 
+ extern "C" void jsp_online_refuse_for_mods(void);   /* jsp_online.cpp: the game's own online off for this session, with the reason */
++extern "C" int jsp_mods_set_cpk_size(const char* archive, uint64_t expect, uint64_t now);   /* jsp_mods_cpksize.cpp (ENHANCEMENT, grown archives) */
++extern "C" int jsp_mods_set_model_pools(uint32_t main_size, uint32_t vram_size, uint32_t io_size);   /* jsp_mods_cpksize.cpp (model pools) */
+ 
+ namespace {
+ 
+@@ -328,6 +330,7 @@ struct State {
+     std::map<std::string, Served> served;   // by archive_key (the basename; case folded on Windows)
+     std::mutex mu;
+     std::map<std::string, Verified> verified;   // by path_key of the host path; filled at start for every copy found, later on first open
++    bool grown = false;   // ENHANCEMENT (grown archives): a served archive is larger than its copies (stats by path report the virtual size)
+ };
+ State* g_st = nullptr;                                // set once by jsp_mods_init, never freed (fds may outlive any teardown)
+ std::atomic<int> g_kind{ (int)DigestKind::None };   // the set's DigestKind (Refused also after a gameplay copy differs)
+@@ -415,10 +418,26 @@ bool loose_log_once(const std::string& key)
+     std::lock_guard<std::mutex> lk(g_st->mu);
+     return g_st->loose_logged.insert(key).second;
+ }
++std::string check_copy(const Served& s, const char* host_path, uint64_t* size_out);
+ int p_resolve(const char* guest, char* host, size_t cap, uint64_t* vsize)
+ {
+     const LooseEntry* e = loose_entry(guest);
+-    if (!e) return 0;
++    if (!e) {
++        // ENHANCEMENT (grown archives): a stat by path of a served archive that grew reports the virtual size, as an fd's fstat does
++        // (ps3emu/fs_vfile.h serves only fds). The host path is left alone; only the planned copy is answered with the virtual size.
++        State* st = g_st;
++        if (vsize && host && host[0] && st && st->grown) {
++            const auto it = st->served.find(archive_key(host, g_fold_case));
++            if (it != st->served.end() && it->second.plan.virt_size != it->second.plan.orig_size) {
++                std::lock_guard<std::mutex> lk(st->mu);
++                const std::string key = path_key(host, g_fold_case);
++                auto v = st->verified.find(key);
++                if (v == st->verified.end()) { Verified r; r.why = check_copy(it->second, host, &r.size); v = st->verified.emplace(key, r).first; }
++                if (v->second.why.empty()) *vsize = it->second.plan.virt_size;
++            }
++        }
++        return 0;
++    }
+     if (e->host.size() + 1 > cap) {   // the game would read the game-folder path (or nothing) under a digest that says modded
+         if (loose_log_once("cap " + e->s.path)) logl("[mods] loose " + e->s.path + ": the host path is too long for the open: not served, the set no longer runs as listed (online refused)");
+         g_kind.store((int)DigestKind::Refused);
+@@ -612,6 +631,7 @@ std::string eboot_id(const char* path)
+ }
+ 
+ std::vector<RosterFighter> g_roster;   // ENHANCEMENT (roster): the applied mods' added fighters, for jsp_roster.cpp
++std::vector<ModSet::AddonMap> g_addon_maps;   // ENHANCEMENT (addon-map): the applied add-on stages, for jsp_roster.cpp
+ 
+ }  // namespace
+ 
+@@ -640,6 +660,11 @@ extern "C" void jsp_mods_init(const char* vfs_root, const char* eboot, const cha
+     opt.list_name = c.list;
+     opt.title_id = title_id ? title_id : "";
+     opt.eboot_id = eboot_id(eboot);
++    {   // ENHANCEMENT (grown archives): replacements larger than their slot, US 1.00 only (the size table's address); JSP_MODS_APPEND=0 turns it off
++        std::string k4;
++        const char* ap = env_utf8("JSP_MODS_APPEND", k4);
++        opt.allow_append = opt.title_id == "BLUS31519" && !(ap && std::string(ap) == "0");
++    }
+     std::string disc = vfs_root && *vfs_root ? vfs_root : ".";
+     while (!disc.empty() && (disc.back() == '/' || disc.back() == '\\')) disc.pop_back();
+     const std::string disc_dir = disc + "/PS3_GAME/USRDIR/data/PS3/";
+@@ -651,7 +676,10 @@ extern "C" void jsp_mods_init(const char* vfs_root, const char* eboot, const cha
+     // Keep only the files a plan serves; mod.json and refused mods' files are closed now.
+     std::map<std::string, bool> used;
+     for (const auto& kv : st->set.plans)
+-        for (const Segment& sg : kv.second.segs) if (sg.kind == Segment::ModFile) used[sg.rel] = true;
++        for (const Segment& sg : kv.second.segs) {
++            if (sg.kind == Segment::ModFile) used[sg.rel] = true;
++            for (const Segment& alt : sg.alts) if (alt.kind == Segment::ModFile) used[alt.rel] = true;   // ENHANCEMENT (addon-map): a switch's versions
++        }
+     for (const auto& kv : st->set.loose) if (!kv.second.file.empty()) used[kv.second.file] = true;
+     for (auto& kv : st->files) if (!used.count(kv.first)) ModsRoot::close(kv.second);
+     for (const auto& kv : st->set.plans) {
+@@ -661,6 +689,42 @@ extern "C" void jsp_mods_init(const char* vfs_root, const char* eboot, const cha
+         s.gameplay = gameplay_archive(st->set, kv.first);
+         s.logged.reset(new std::atomic<bool>[kv.second.overrides.size() + 1]());
+     }
++    // ENHANCEMENT (J-Stars Mod Loader, model pools): with a mod set active on the US disc, the fighter model pools get room for high-poly
++    // models (JSP_MODS_POOLS=0 off; JSP_POOL_M / JSP_POOL_V / JSP_POOL_I = sizes in hex).
++    if (opt.allow_append && !st->served.empty()) {
++        std::string k5, k6, k7, k8;
++        const char* off = env_utf8("JSP_MODS_POOLS", k5);
++        auto hexenv = [&](const char* n, std::string& keep, uint32_t def) { const char* v = env_utf8(n, keep); return v && *v ? (uint32_t)std::strtoul(v, nullptr, 16) : def; };
++        if (!(off && std::string(off) == "0")) {
++            jsp_mods_set_model_pools(hexenv("JSP_POOL_M", k6, 0x180000u), hexenv("JSP_POOL_V", k7, 0x600000u), hexenv("JSP_POOL_I", k8, 0x380000u));
++            // The IO memory the game maps for the RSX is a fixed 58 MB inside its own main memory; the pools above already take more of
++            // it, and doubling the per-frame vertex buffers as well ran it out (battle blocks came back NULL). Opt-in only.
++            std::string k9;
++            const char* bp = env_utf8("JSP_MODS_BIG_PACKETS", k9);
++            if (bp && std::string(bp) == "1") {
++                extern int g_jsp_mods_big_packets;   // jsp_mods_cpksize.cpp: the per-frame vertex buffers twice their size
++                g_jsp_mods_big_packets = 1;
++                logl("[mods] per-frame vertex buffers (SpDynamicPacket, SpDynamicPacket Video): twice the game's size (JSP_MODS_BIG_PACKETS=1)");
++            }
++        }
++    }
++    // ENHANCEMENT (grown archives): the image checks each archive's size against its table; a grown archive's row is set to the virtual size
++    // before the guest starts. If the table is not the expected one, that archive is read stock (a grown size the game rejects would leave the
++    // boot black) and the set no longer runs as listed.
++    for (auto it = st->served.begin(); it != st->served.end();) {
++        const Plan& pl = it->second.plan;
++        if (pl.virt_size == pl.orig_size) { ++it; continue; }
++        if (jsp_mods_set_cpk_size(pl.archive.c_str(), pl.orig_size, pl.virt_size)) {
++            logl(fmt("[mods] grow %s: the image's archive size table now names %llu B", pl.archive.c_str(), (unsigned long long)pl.virt_size));
++            st->grown = true;
++            ++it;
++        } else {
++            logl(fmt("[mods] grow %s: the image's archive size table could not be set (another disc or an unexpected table): the archive is read "
++                     "stock and the set does not run as listed", pl.archive.c_str()));
++            st->set.digest_kind = DigestKind::Refused;
++            it = st->served.erase(it);
++        }
++    }
+     // Every copy the game can open, checked now, before the digest is published: hdd0 is PS3_HDD0_ROOT, else the disc root (ppu_fs host_path).
+     bool gameplay_differs = false;
+     if (!st->served.empty()) {
+@@ -707,8 +771,9 @@ extern "C" void jsp_mods_init(const char* vfs_root, const char* eboot, const cha
+     }
+     g_kind.store((int)st->set.digest_kind);
+     g_roster = st->set.roster;
++    g_addon_maps = st->set.addon_maps;
+     g_st = st;
+-    if (!st->loose.empty()) {
++    if (!st->loose.empty() || st->grown) {   // ENHANCEMENT (grown archives): the resolver also answers stats of a grown archive
+         __atomic_store_n(&g_ps3_fs_vfile_ops, &k_ops, __ATOMIC_RELEASE);
+         __atomic_store_n(&g_ps3_fs_path_ops, &k_path_ops, __ATOMIC_RELEASE);
+         logl(fmt("[mods] serving %llu loose file(s) through the path resolver", (unsigned long long)st->loose.size()));
+@@ -768,6 +833,27 @@ extern "C" int jsp_mods_roster_cards(int* id, int* card_as, int cap)
+     return n;
+ }
+ 
++/* ENHANCEMENT (addon-map, jsp_roster.cpp). The applied add-on stages in load order: base stage id and name row; returns the count. */
++extern "C" int jsp_mods_addon_maps(int* base, int* name_row, int* preview, int cap)
++{
++    int n = 0;
++    for (const auto& m : g_addon_maps) {
++        if (n >= cap) break;
++        base[n] = m.base; name_row[n] = m.name_row; preview[n] = m.preview;
++        ++n;
++    }
++    return n;
++}
++/* ENHANCEMENT (addon-map): the stage the guest chose; -1 = the disc's stages. Every switch region serves that add-on's bytes from now on. */
++extern "C" void jsp_mods_select_addon_map(int k)
++{
++    if (k >= (int)g_addon_maps.size()) k = -1;
++    const int was = jmods::addon_map_selector().exchange(k);
++    if (was != k)
++        logl(k < 0 ? std::string("[mods] add-on stage: off (the disc's stages)")
++                   : fmt("[mods] add-on stage %d chosen: %s on stage %d", k, g_addon_maps[(size_t)k].mod_id.c_str(), g_addon_maps[(size_t)k].base));
++}
++
+ /* The final character list (stock ids plus the added ones, no terminator); returns its length, or 0 when it does not fit cap. */
+ extern "C" int jsp_mods_roster_list(uint32_t* out, int cap)
+ {
+diff --git a/port/CMakeLists.txt b/port/CMakeLists.txt
+index 362c219..92d4c15 100644
+--- a/port/CMakeLists.txt
++++ b/port/CMakeLists.txt
+@@ -239,6 +239,7 @@ add_executable(${PROJECT_NAME}
+     jsp_online_menu.cpp # ENHANCEMENT: the layout B online menus (hub, Rooms, Online Settings) over the game's own art, off unless JSP_ONLINE_MENU_B=1
+     jsp_online_roomdata.cpp # ENHANCEMENT: the room tag of this game's rooms and the Rooms page's room list over toolkit patch 7943 (JSP_ROOM_ADVERT=0 / JSP_ROOM_LIST=0 off)
+     jsp_hdtex.cpp      # ENHANCEMENT: the disc-locked HD texture pack (HD_TEXTURES=0 off; toolkit 7996 g_hdtex_provider)
++    jsp_mods_cpksize.cpp   # ENHANCEMENT (J-Stars Mod Loader): grown archives, the image's archive size table
+     jsp_mods.cpp       # ENHANCEMENT: the mods folder (mods.txt, JSP_MODS_LIST/JSP_MODS_DIR, JSP_MODS=0 off): virtual CPK archives through toolkit patch 6502
+     feat_menu_pages.cpp  # ENHANCEMENT: two-page main menu, on by default (MENU_PAGES=0 off); Battle Modes page with Training Mode and Impossible Mode rows
+     feat_training_opts.cpp  # ENHANCEMENT: more Training options (CPU Level / Behavior, position resets and saved positions, Support cooldown, Infinite Victory Burst, key line); TRAIN_OPTS=0 off
+diff --git a/port/lift_insn_patches.json b/port/lift_insn_patches.json
+index afd97ef..8e87d1a 100644
+--- a/port/lift_insn_patches.json
++++ b/port/lift_insn_patches.json
+@@ -76,6 +76,20 @@
+    "new": "0x38600000",
+    "guard": "g_jsp_native_fight_armed",
+    "note": "online rollback (jsp_net_native_fight.cpp, US 1.00): bl 0x4862B0 -> li r3,0; only while rollback runs an online fight"
++  },
++  {
++   "addr": "0x00641C30",
++   "orig": "0x7FBD07B4",
++   "new": "0x57BD083C",
++   "guard": "g_jsp_mods_big_packets",
++   "note": "ENHANCEMENT (J-Stars Mod Loader, US 1.00): func_00641BF8 makes the per-frame vertex buffers SpDynamicPacket (x3, size cfg+0x28) and SpDynamicPacket Video (x2, size cfg+0x2C); extsw r29,r29 after each size load -> slwi r29,r29,1 doubles the size (high-poly mod models overflowed it: spikes); only while a mod set runs (jsp_mods.cpp)"
++  },
++  {
++   "addr": "0x00641C98",
++   "orig": "0x7FBD07B4",
++   "new": "0x57BD083C",
++   "guard": "g_jsp_mods_big_packets",
++   "note": "ENHANCEMENT (J-Stars Mod Loader, US 1.00): func_00641BF8 makes the per-frame vertex buffers SpDynamicPacket (x3, size cfg+0x28) and SpDynamicPacket Video (x2, size cfg+0x2C); extsw r29,r29 after each size load -> slwi r29,r29,1 doubles the size (high-poly mod models overflowed it: spikes); only while a mod set runs (jsp_mods.cpp)"
+   }
+  ]
+ }
+diff --git a/port/jsp_roster.cpp b/port/jsp_roster.cpp
+index 833168f..7458f9e 100644
+--- a/port/jsp_roster.cpp
++++ b/port/jsp_roster.cpp
+@@ -39,6 +39,8 @@
+ #include <cstdint>
+ #include <cstdlib>
+ #include <cstring>
++#include <set>
++#include <string>
+ 
+ #include "ps3emu/ps3types.h"
+ #include "ppu_recomp.h"
+@@ -189,13 +191,28 @@ int g_card_ids[8], g_card_donors[8];
+ 
+ // func_0051BDC8 entry (lift_game_hooks.json): an added id's card name gets its donor's digits for the length of the lookup (the pure rule
+ // is jmods::card_redirect_enter in jsp_mods_core.h).
++static void stage_preview_redirect(ppu_context* c);   // below, with the add-on stage hooks
+ extern "C" void jsp_card_as_enter(ppu_context* c)
+ {
+     t_card.at = 0;
+-    if (g_card_n <= 0 || !g_live || (uint32_t)c->gpr[4] != kCardKind) return;
++    stage_preview_redirect(c);
++    if (g_card_n <= 0 || !g_live) return;   // every lookup kind: the name forms are narrow (jmods::id_name_at)
+     const uint32_t p = (uint32_t)c->gpr[5];
+     if (p < 0x10000u || p >= 0xE0000000u) return;   // the guest's stacks are at 0xD0000000
+     static bool said = false;
++    // Each distinct looked-up name once: those with an added id, or every name with JSP_ROSTER_LOG=1 (at most 3000).
++    static int all = -1;
++    if (all < 0) { const char* e = std::getenv("JSP_ROSTER_LOG"); all = (e && *e == '1') ? 1 : 0; }
++    static std::set<std::string> seen;
++    if (seen.size() < 3000) {
++        char nm[65]; size_t k = 0;
++        for (; k < 64; ++k) { nm[k] = (char)vm_read8(p + (uint32_t)k); if (!nm[k]) break; }
++        nm[k < 64 ? k : 64] = 0;
++        bool want = all == 1;
++        for (int i = 0; i < g_card_n && !want; ++i) { char d[8]; std::snprintf(d, sizeof d, "%03d", g_card_ids[i]); want = std::strstr(nm, d) != nullptr; }
++        if (want && seen.insert(std::string(nm) + "#" + std::to_string((unsigned)c->gpr[4])).second)
++            std::fprintf(stderr, "[roster] name lookup kind %u \"%s\" (lr %08X)\n", (unsigned)c->gpr[4], nm, (uint32_t)c->lr);
++    }
+     if (jmods::card_redirect_enter([](uint32_t a) { return (uint8_t)vm_read8(a); }, [](uint32_t a, uint8_t v) { vm_write8(a, v); },
+                                    p, g_card_ids, g_card_donors, g_card_n, t_card) && !said) {
+         said = true;
+@@ -207,7 +224,222 @@ extern "C" void jsp_card_as_leave(ppu_context*)
+     jmods::card_redirect_leave([](uint32_t a, uint8_t v) { vm_write8(a, v); }, t_card);
+ }
+ 
++extern "C" int jsp_mods_addon_maps(int* base, int* name_row, int* preview, int cap);
++extern "C" void jsp_mods_select_addon_map(int k);
++namespace {
++constexpr int kAddonStageId = 100;
++int g_amap_n = -1, g_amap_base[16], g_amap_row[16], g_amap_prev[16];
++void amap_load()
++{
++    if (g_amap_n >= 0) return;
++    g_amap_n = jsp_mods_addon_maps(g_amap_base, g_amap_row, g_amap_prev, 16);
++    for (int k = 0; k < g_amap_n; ++k)
++        std::fprintf(stderr, "[roster] add-on stage %d: carousel id %d on stage %d, name row %d, preview %d\n", k, kAddonStageId + k, g_amap_base[k], g_amap_row[k], g_amap_prev[k]);
++}
++int amap_of(int id) { return id >= kAddonStageId && id < kAddonStageId + g_amap_n ? id - kAddonStageId : -1; }
++struct StageMsg { uint32_t panel = 0; int cmd = -1, old = -1, neu = -1; };
++thread_local StageMsg t_sm;
++thread_local uint32_t t_thumb_panel = 0;
++thread_local int t_thumb_id = -1;
++thread_local int t_thumb_k = -1;   // the add-on stage whose preview func_00276860 is drawing (jsp_card_as_enter redirects its lookup)
++}
++// An add-on stage's own preview: the stage select's logo set (panel+0x50, map_select_logo_texture of the ALL pack) holds the "?" entry's
++// region previews "512_256_map_ico_012_HOKUBEI/OUSHU/ASIA.png"; this build shows only HOKUBEI, and the Mod Loader writes the add-on stages'
++// previews over OUSHU (preview 0) and ASIA (preview 1). While func_00276860 draws an add-on stage, its lookup of the base stage's preview
++// (the name it printed into its own stack buffer) is made in the logo set under that name.
++static void stage_preview_redirect(ppu_context* c)
++{
++    const int k = t_thumb_k;
++    if (k < 0 || k >= g_amap_n || g_amap_prev[k] < 0 || g_amap_prev[k] > 1 || !t_thumb_panel) return;
++    const uint32_t p = (uint32_t)c->gpr[5];
++    if (p < 0x00A00000u || p >= 0xE0000000u) return;   // the drawing function's own buffer, on its stack (never the image's strings)
++    char want[40];
++    std::snprintf(want, sizeof want, "512_256_map_ico_%03d.png", g_amap_base[k]);
++    for (size_t i = 0;; ++i) {
++        if ((char)vm_read8(p + (uint32_t)i) != want[i]) return;
++        if (!want[i]) break;
++    }
++    const uint32_t logos = vm_read32(t_thumb_panel + 0x50);
++    if (logos < 0x10000u || logos >= 0xE0000000u) return;
++    const char* to = g_amap_prev[k] == 0 ? "512_256_map_ico_012_OUSHU.png" : "512_256_map_ico_012_ASIA.png";
++    for (size_t i = 0;; ++i) { vm_write8(p + (uint32_t)i, (uint8_t)to[i]); if (!to[i]) break; }
++    c->gpr[3] = logos;
++    static bool said = false;
++    if (!said) { said = true; std::fprintf(stderr, "[roster] add-on stage %d preview: %s from the logo set\n", k, to); }
++}
++// ENHANCEMENT (J-Stars Mod Loader): func_0018BAB4(r3, r4 = fighter id) looks the id up in a fixed 53-pair table (0x00757108, {id, bubble
++// style 0..2}) for the select screen's name bubble ("chip_hukidashi_%03d.png", func_0018D7BC). Ids 19..21 are not in it (-1: no bubble
++// texture, a blank white box). For an added id, the lookup is made for its donor's id (donor_of): r4 is an argument register the
++// callee alone reads, so nothing has to be put back.
++// The stock fighter an added id stands in for: its card donor ("card_as"), else its "logo_as" (a mod with its own card has no card_as).
++static int donor_of(int id)
++{
++    for (int i = 0; i < g_card_n; ++i) if (g_card_ids[i] == id && g_card_donors[i] >= 0) return g_card_donors[i];
++    for (int i = 0; i < g_added_n; ++i) if (g_added[i].id == id && g_added[i].logo_as >= 0) return g_added[i].logo_as;
++    return -1;
++}
++extern "C" void jsp_bubble_as_enter(ppu_context* c)
++{
++    if (g_amap_n > 0) jsp_mods_select_addon_map(-1);   // Character Select: a stage is chosen again after it (add-on stages)
++    if (g_added_n <= 0 || !g_live) return;
++    const int d = donor_of((int)(int32_t)c->gpr[4]);
++    if (d >= 0) c->gpr[4] = (uint64_t)(int64_t)d;
++}
++extern "C" void jsp_bubble_as_leave(ppu_context*) {}
++
++
++// ENHANCEMENT (J-Stars Mod Loader): the fighter's display name. func_0033A1A0(text, r4 = fighter id) finds the id's record
++// (func_00442F68: id at +4, name row at +0xC; an added id has no usable one) and fetches row +0xC of text table 0xB
++// (A_CharacterName_<LANG>.pak, row N = CharacterName_NNN) through func_0033A4C0, which locates the table with func_0033A464 and then
++// reads row r29. For an added id the record is the donor's; once the table is known, the added id's own row is used instead when it holds
++// text (more than the 4 bytes of an empty string: BOM + terminator), so a mod's CharacterName_019 shows and an empty one falls back to
++// the donor's name. All three run on the calling thread, unnested for one name.
++namespace {
++thread_local int t_name_id = -1;        // the added id whose name is being fetched, -1 = none
++thread_local bool t_name_fetch = false; // inside func_0033A4C0 for table 0xB of that fetch
++}
++extern "C" void jsp_name_as_enter(ppu_context* c)
++{
++    t_name_id = -1;
++    if (g_added_n <= 0 || !g_live) return;
++    const int id = (int)(int32_t)c->gpr[4];
++    const int d = donor_of(id);
++    if (d >= 0) { t_name_id = id; c->gpr[4] = (uint64_t)(int64_t)d; }
++}
++extern "C" void jsp_name_as_leave(ppu_context* c)
++{
++    if (t_name_id >= 0) {
++        static std::set<int> said;
++        if (said.insert(t_name_id).second)
++            std::fprintf(stderr, "[roster] name: id %d -> text %08X\n", t_name_id, (uint32_t)c->gpr[3]);
++    }
++    t_name_id = -1;
++    t_name_fetch = false;
++}
++namespace {   // add-on stage names (stage_label_enter): the rows queued for a label's table 1 fetches, taken in turn
++thread_local int t_map_row = -1;
++thread_local bool t_map_fetch = false;
++thread_local int t_rows[2] = { -1, -1 };
++thread_local int t_nrows = 0, t_rowi = 0;
++}
++extern "C" void jsp_name_fetch_enter(ppu_context* c)
++{
++    t_name_fetch = t_name_id >= 0 && (int)(int32_t)c->gpr[4] == 0xB;
++    t_map_fetch = false;
++    if (t_nrows > 0 && t_rowi < t_nrows && (int)(int32_t)c->gpr[4] == 1) {   // table 1: K_MapName_<LANG>, a stage label's fetch
++        t_map_row = t_rows[t_rowi++];
++        t_map_fetch = t_map_row >= 0;
++    }
++}
++extern "C" void jsp_name_fetch_leave(ppu_context*) { t_name_fetch = false; t_map_fetch = false; }
++extern "C" void jsp_name_table_enter(ppu_context*) {}
++extern "C" void jsp_name_table_leave(ppu_context* c)
++{
++    if (!t_name_fetch && !t_map_fetch) return;
++    const int row = t_name_fetch ? t_name_id : t_map_row;
++    t_name_fetch = t_map_fetch = false;
++    const uint32_t t = (uint32_t)c->gpr[3];
++    if (t < 0x10000u || t >= 0xE0000000u) return;
++    if (vm_read32(t + 8) <= (uint32_t)row) return;                          // STPK row count
++    const uint32_t size = vm_read32(t + 0x10 + 0x30u * (uint32_t)row + 4);
++    if (size > 4) c->gpr[29] = (uint64_t)(int64_t)row;                      // func_0033A4C0 reads row r29 after this returns
++}
++
+ // The unlock cheat's wrapper calls this itself when it owns the save-update hook (one registration either way).
++// ---- ENHANCEMENT (J-Stars Mod Loader): add-on stages (jsp_mods_core.h "addon-map", the PS4 Mod Loader's Add-on Maps) ----------------
++// The stage select panel (func_0027757C, its message handler: panel+0x30 the command, 6 Left, 7 Right, 9 "which stage": the answer at
++// +0x34; +0x44 the shown stage id, +0x4C the one before, the carousel order at TOC+0x4E4 +0x34, -1 ended) gets the add-on stages after the
++// stock ones as ids 100 + k (as the PS4 runtime). Command 9 answers with the add-on's base stage id and chooses the add-on
++// (jsp_mods_select_addon_map: from then on the base stage's switched entries serve its bytes); a stock stage, or Character Select, chooses
++// none. The preview (func_00276860) draws the base stage's picture; the name (func_0033A130(text, id)) is the add-on's own row.
++extern "C" void jsp_stage_msg_enter(ppu_context* c)
++{
++    t_sm.cmd = -1;
++    amap_load();
++    if (g_amap_n <= 0) return;
++    const uint32_t panel = (uint32_t)c->gpr[3];
++    if (panel < 0x10000u || panel >= 0xE0000000u) return;
++    const int cmd = (int)vm_read32(panel + 0x30);
++    if (cmd == 9) { t_sm = { panel, 9, -1, -1 }; return; }
++    if (cmd != 6 && cmd != 7) return;
++    const uint32_t tbl = vm_read32((uint32_t)c->gpr[2] + 0x4E4u);
++    if (tbl < 0x10000u || tbl >= 0xE0000000u) return;
++    std::vector<int> list;
++    for (uint32_t i = 0; i < 32; ++i) { const int v = (int)vm_read32(tbl + 0x34u + 4u * i); if (v < 0) break; list.push_back(v); }
++    if (list.empty()) return;
++    for (int k = 0; k < g_amap_n; ++k) list.push_back(kAddonStageId + k);
++    const int old = (int)vm_read32(panel + 0x44);
++    int pos = 0;
++    for (size_t i = 0; i < list.size(); ++i) if (list[i] == old) { pos = (int)i; break; }
++    const int nn = (int)list.size();
++    t_sm = { panel, cmd, old, list[(size_t)(cmd == 7 ? (pos + 1) % nn : (pos - 1 + nn) % nn)] };
++    if (amap_of(old) >= 0) vm_write32(panel + 0x44, (uint32_t)g_amap_base[amap_of(old)]);   // the game's own step runs from a stock id
++}
++extern "C" void jsp_stage_msg_leave(ppu_context*)
++{
++    if (t_sm.cmd < 0) return;
++    const uint32_t panel = t_sm.panel;
++    if (t_sm.cmd == 6 || t_sm.cmd == 7) {
++        vm_write32(panel + 0x4C, (uint32_t)t_sm.old);
++        vm_write32(panel + 0x44, (uint32_t)t_sm.neu);
++    } else {
++        const int k = amap_of((int)vm_read32(panel + 0x34));
++        if (k >= 0) vm_write32(panel + 0x34, (uint32_t)g_amap_base[k]);
++        jsp_mods_select_addon_map(k);
++    }
++    t_sm.cmd = -1;
++}
++extern "C" void jsp_stage_thumb_enter(ppu_context* c)
++{
++    t_thumb_panel = 0;
++    amap_load();
++    if (g_amap_n <= 0) return;
++    const uint32_t panel = (uint32_t)c->gpr[3];
++    if (panel < 0x10000u || panel >= 0xE0000000u) return;
++    const int id = (int)vm_read32(panel + 0x44), k = amap_of(id);
++    if (k < 0) return;
++    t_thumb_panel = panel; t_thumb_id = id; t_thumb_k = k;
++    vm_write32(panel + 0x44, (uint32_t)g_amap_base[k]);
++}
++extern "C" void jsp_stage_thumb_leave(ppu_context*)
++{
++    if (t_thumb_panel) vm_write32(t_thumb_panel + 0x44, (uint32_t)t_thumb_id);
++    t_thumb_panel = 0; t_thumb_k = -1;
++}
++// The stage name labels: func_00276E90 sets the shown and the previous stage's names (+0x44, +0x4C), func_00276F8C the shown one twice,
++// each through func_0033A130(text, id) -> row table[id] of text table 1 (it may end in a jump, so it is not hooked itself). For an add-on
++// id the label runs with the base id in the panel and the add-on's rows queued in call order; the table 1 fetches take them in turn.
++namespace {
++struct LabelState { uint32_t panel = 0; int cur = -1, prev = -1; };
++thread_local LabelState t_lab;
++void stage_label_enter(ppu_context* c, bool second_is_prev)
++{
++    t_lab.panel = 0; t_nrows = t_rowi = 0;
++    amap_load();
++    if (g_amap_n <= 0) return;
++    const uint32_t panel = (uint32_t)c->gpr[3];
++    if (panel < 0x10000u || panel >= 0xE0000000u) return;
++    const int cur = (int)vm_read32(panel + 0x44), prev = (int)vm_read32(panel + 0x4C);
++    const int kc = amap_of(cur), kp = second_is_prev ? amap_of(prev) : kc;
++    if (kc < 0 && kp < 0) return;
++    t_rows[0] = kc >= 0 ? g_amap_row[kc] : -1;
++    t_rows[1] = kp >= 0 ? g_amap_row[kp] : -1;
++    t_nrows = 2;
++    t_lab = { panel, cur, prev };
++    if (kc >= 0) vm_write32(panel + 0x44, (uint32_t)g_amap_base[kc]);
++    if (second_is_prev && kp >= 0) vm_write32(panel + 0x4C, (uint32_t)g_amap_base[kp]);
++}
++void stage_label_leave()
++{
++    if (t_lab.panel) { vm_write32(t_lab.panel + 0x44, (uint32_t)t_lab.cur); vm_write32(t_lab.panel + 0x4C, (uint32_t)t_lab.prev); }
++    t_lab.panel = 0; t_nrows = t_rowi = 0; t_map_row = -1; t_map_fetch = false;
++}
++}
++extern "C" void jsp_stage_label1_enter(ppu_context* c) { stage_label_enter(c, true); }
++extern "C" void jsp_stage_label1_leave(ppu_context*) { stage_label_leave(); }
++extern "C" void jsp_stage_label2_enter(ppu_context* c) { stage_label_enter(c, false); }
++extern "C" void jsp_stage_label2_leave(ppu_context*) { stage_label_leave(); }
++
+ extern "C" void jsp_roster_after_save_update(ppu_context* c) { owned_after_update(c); }
+ 
+ extern "C" void jsp_register_roster_overrides(void)
+@@ -265,6 +497,23 @@ extern "C" void jsp_register_roster_overrides(void)
+ #else   // !JSP_US_CODE: the symbols the rest of the port links to, doing nothing
+ extern "C" void jsp_card_as_enter(ppu_context*) {}
+ extern "C" void jsp_card_as_leave(ppu_context*) {}
++extern "C" void jsp_bubble_as_enter(ppu_context*) {}
++extern "C" void jsp_bubble_as_leave(ppu_context*) {}
++
++extern "C" void jsp_name_as_enter(ppu_context*) {}
++extern "C" void jsp_name_as_leave(ppu_context*) {}
++extern "C" void jsp_name_fetch_enter(ppu_context*) {}
++extern "C" void jsp_name_fetch_leave(ppu_context*) {}
++extern "C" void jsp_name_table_enter(ppu_context*) {}
++extern "C" void jsp_name_table_leave(ppu_context*) {}
++extern "C" void jsp_stage_msg_enter(ppu_context*) {}
++extern "C" void jsp_stage_msg_leave(ppu_context*) {}
++extern "C" void jsp_stage_thumb_enter(ppu_context*) {}
++extern "C" void jsp_stage_thumb_leave(ppu_context*) {}
++extern "C" void jsp_stage_label1_enter(ppu_context*) {}
++extern "C" void jsp_stage_label1_leave(ppu_context*) {}
++extern "C" void jsp_stage_label2_enter(ppu_context*) {}
++extern "C" void jsp_stage_label2_leave(ppu_context*) {}
+ extern "C" void jsp_roster_after_save_update(ppu_context*) {}
+ extern "C" void jsp_register_roster_overrides(void)
+ {
+diff --git a/port/lift_game_hooks.json b/port/lift_game_hooks.json
+index 5183981..41e244e 100644
+--- a/port/lift_game_hooks.json
++++ b/port/lift_game_hooks.json
+@@ -85,6 +85,14 @@
+     {"addr": "0x0032D288", "end": "0x0032D2F4", "enter": "jsp_vsc_remove_enter", "leave": "jsp_vsc_remove_leave"},
+     {"addr": "0x00333FCC", "end": "0x00333FE0", "enter": "jsp_vsc_setpic_enter", "leave": "jsp_six_noop"},
+     {"addr": "0x002EEE90", "end": "0x002EF788", "enter": "jsp_pick_build_enter", "leave": "jsp_pick_build_leave"},
+-    {"addr": "0x0051BDC8", "end": "0x0051C030", "enter": "jsp_card_as_enter", "leave": "jsp_card_as_leave"}
++    {"addr": "0x0051BDC8", "end": "0x0051C030", "enter": "jsp_card_as_enter", "leave": "jsp_card_as_leave"},
++    {"addr": "0x0018BAB4", "end": "0x0018BB04", "enter": "jsp_bubble_as_enter", "leave": "jsp_bubble_as_leave"},
++    {"addr": "0x0033A1A0", "end": "0x0033A22C", "enter": "jsp_name_as_enter", "leave": "jsp_name_as_leave"},
++    {"addr": "0x0027757C", "end": "0x00277FA4", "enter": "jsp_stage_msg_enter", "leave": "jsp_stage_msg_leave"},
++    {"addr": "0x00276860", "end": "0x00276A30", "enter": "jsp_stage_thumb_enter", "leave": "jsp_stage_thumb_leave"},
++    {"addr": "0x00276E90", "end": "0x00276F8C", "enter": "jsp_stage_label1_enter", "leave": "jsp_stage_label1_leave"},
++    {"addr": "0x00276F8C", "end": "0x0027722C", "enter": "jsp_stage_label2_enter", "leave": "jsp_stage_label2_leave"},
++    {"addr": "0x0033A4C0", "end": "0x0033A540", "enter": "jsp_name_fetch_enter", "leave": "jsp_name_fetch_leave"},
++    {"addr": "0x0033A464", "end": "0x0033A4C0", "enter": "jsp_name_table_enter", "leave": "jsp_name_table_leave"}
+   ]
+ }
+diff --git a/port/feat_3v3.cpp b/port/feat_3v3.cpp
+index 5602858..a208b39 100644
+--- a/port/feat_3v3.cpp
++++ b/port/feat_3v3.cpp
+@@ -1084,9 +1084,11 @@ extern "C" void jsp_six_teardown2_enter(ppu_context* ctx) { six_newtest(ctx, "be
+ extern "C" void jsp_six_teardown3_enter(ppu_context* ctx) { six_newtest(ctx, "before func_0043E018"); six_heap_restore("func_0043E018"); six_newtest(ctx, "after restore"); }
+ __attribute__((weak)) void model_preview_layout_enter(ppu_context* ctx);   /* feat_model_preview.cpp (may be absent): func_0043E644(heap manager, layout, mask) is entered */
+ extern "C" void jsp_six_teardown4_enter(ppu_context* ctx) { if (model_preview_layout_enter) model_preview_layout_enter(ctx); six_newtest(ctx, "before func_0043E644"); six_heap_restore("func_0043E644"); six_newtest(ctx, "after restore"); }
++extern "C" void jsp_memwatch_alloc(uint32_t heap, uint32_t size, uint32_t desc, uint32_t lr);   /* jsp_mods_cpksize.cpp (J-Stars Mod Loader) */
+ extern "C" void jsp_six_heapalloc_leave(ppu_context* ctx)
+ {
+     const int big = t_six_big; const uint32_t sz = t_six_alloc_size; t_six_alloc_size = 0;
++    jsp_memwatch_alloc(t_six_alloc_heap, sz, (uint32_t)ctx->gpr[3], (uint32_t)ctx->lr);   /* ENHANCEMENT (J-Stars Mod Loader): the memory watch */
+     { static const bool hl = std::getenv("SIX_HEAPLOG") != nullptr; static int n = 0;   /* G3: every heap block of 32 KB or more */
+       if (hl && sz >= 0x8000u && n++ < 300) { { const uint32_t dd = (uint32_t)ctx->gpr[3]; const bool ok = dd >= 0x10000u && dd < 0x30000000u;
+           std::printf("[sixh] heap %08X size %08X -> %08X (addr %08X) lr %08X place %d t=%llu\n", t_six_alloc_heap, sz, dd, ok ? vm_read32(dd + 4) : 0u, (uint32_t)ctx->lr, t_six_place, (unsigned long long)GetTickCount64()); } std::fflush(stdout); } }
+diff --git a/port/jsp_mods_cpksize.cpp b/port/jsp_mods_cpksize.cpp
+new file mode 100644
+index 0000000..bfc9fab
+--- /dev/null
++++ b/port/jsp_mods_cpksize.cpp
+@@ -0,0 +1,150 @@
++// jsp_mods_cpksize.cpp -- ENHANCEMENT (J-Stars Mod Loader, "grown archives"): the image's CPK archive size table.
++//
++// The US 1.00 image (BLUS31519) keeps one row per CPK archive at 0x0094FCB0, 7 rows of 0x18 bytes:
++//   +0x00 u32 pointer to the archive's name ("partition_op_<x>_ps3.cpk"), +0x04 u32 0, +0x08 u64 byte size, +0x10 u32 file count, +0x14 u32 1
++// in the order patch, game, character, map, battle, sound, progress (the same table the PS4 build checks at 0x7cb7a0). The game compares an
++// archive's size with its row, so an archive the mods layer serves larger (jsp_mods_core.h, appended replacements) left the boot black. Here
++// the row of that one archive is set to the virtual size, before the guest starts (jsp_mods_init). Nothing is written unless every row has a
++// name pointer into the image, the named row exists and still holds the stock size the plan was made from; otherwise 0 is returned and the
++// caller serves that archive stock. The file count is never changed (replacements add no rows).
++#include <cctype>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++
++#include "ps3emu/ps3types.h"
++#include "ppu_recomp.h"
++
++namespace {
++constexpr uint32_t kTable = 0x0094FCB0u, kRows = 7, kStride = 0x18;
++
++bool same_name(uint32_t guest, const char* host)
++{
++    for (size_t i = 0;; ++i) {
++        const char a = (char)vm_read8(guest + (uint32_t)i), b = host[i];
++        if (std::tolower((unsigned char)a) != std::tolower((unsigned char)b)) return false;
++        if (!a) return true;
++        if (i > 64) return false;
++    }
++}
++uint64_t read_u64(uint32_t a) { return ((uint64_t)vm_read32(a) << 32) | vm_read32(a + 4); }
++}  // namespace
++
++extern "C" int jsp_mods_set_cpk_size(const char* archive, uint64_t expect, uint64_t now)
++{
++    if (!archive || !*archive || now < expect) return 0;
++    for (uint32_t i = 0; i < kRows; ++i) {   // the table's shape first: every row names an archive inside the image
++        const uint32_t row = kTable + i * kStride;
++        const uint32_t name = vm_read32(row);
++        if (name < 0x10000u || name >= 0x01000000u || vm_read32(row + 0x04) != 0u || vm_read32(row + 0x14) != 1u) {
++            std::fprintf(stderr, "[mods] grow: the archive size table at 0x%08X is not the expected one (row %u)\n", kTable, i);
++            return 0;
++        }
++    }
++    for (uint32_t i = 0; i < kRows; ++i) {
++        const uint32_t row = kTable + i * kStride;
++        if (!same_name(vm_read32(row), archive)) continue;
++        const uint64_t cur = read_u64(row + 0x08);
++        if (cur != expect) {
++            std::fprintf(stderr, "[mods] grow %s: the size table holds %llu B, not the planned copy's %llu B\n", archive,
++                         (unsigned long long)cur, (unsigned long long)expect);
++            return 0;
++        }
++        vm_write32(row + 0x08, (uint32_t)(now >> 32));
++        vm_write32(row + 0x0C, (uint32_t)now);
++        return read_u64(row + 0x08) == now ? 1 : 0;
++    }
++    std::fprintf(stderr, "[mods] grow %s: no row of that name in the archive size table\n", archive);
++    return 0;
++}
++
++// ---- ENHANCEMENT (J-Stars Mod Loader, "model pools"): the fighter model memory budget ----------------------------------------------
++// The US 1.00 image describes the fighter load places' memory pools in a table of named records (0x0090A800..0x0090AF20): per place
++// (6 places, record ids 0x13A..0x13F) three records "character_model_M" (main memory, the _m pack: 0x109800), "character_model_V"
++// (RSX local memory, the _v pack's textures: 0x4B6000) and "character_model_I" (IO memory, the _i pack's geometry: 0x1EF000), each
++// { u32 1, u32 size, u32 alignment, char name[] }. The pools are made from them at boot (func_00424724 -> func_0043DD88) and the game's
++// heaps have no end check, so a model larger than its pool overruns the next place's pool (a converted high-poly model: the second
++// form drawn as spikes). Here every such record that still holds the vanilla size gets the larger size, before the guest starts.
++namespace {
++struct PoolRule { const char* name; uint32_t vanilla; uint32_t size; };
++}
++extern "C" int jsp_mods_set_model_pools(uint32_t main_size, uint32_t vram_size, uint32_t io_size)
++{
++    const PoolRule rules[3] = { { "character_model_M", 0x109800u, main_size }, { "character_model_V", 0x4B6000u, vram_size },
++                                { "character_model_I", 0x1EF000u, io_size } };
++    int changed = 0, seen = 0;
++    for (uint32_t a = 0x0090A800u; a + 12 < 0x0090AF20u; a += 4) {
++        if (vm_read32(a) != 1u) continue;                     // { u32 1, u32 size, u32 alignment, name }
++        const uint32_t size = vm_read32(a + 4), align = vm_read32(a + 8);
++        if (align != 0x10u && align != 0x80u) continue;
++        for (const PoolRule& r : rules) {
++            if (!same_name(a + 12, r.name)) continue;
++            ++seen;
++            if (size != r.vanilla || r.size <= size || (r.size % align) != 0) break;
++            vm_write32(a + 4, r.size);
++            ++changed;
++            break;
++        }
++    }
++    std::fprintf(stderr, "[mods] model pools: %d of %d fighter pool records enlarged (main 0x%X, RSX 0x%X, IO 0x%X)\n", changed, seen,
++                 main_size, vram_size, io_size);
++    return changed;
++}
++
++// ENHANCEMENT (J-Stars Mod Loader, "big packets"): the switch of the two lift_insn_patches.json entries at 0x00641C30 / 0x00641C98
++// (func_00641BF8: SpDynamicPacket x3 and SpDynamicPacket Video x2, the per-frame vertex buffers, made twice their size). Set by
++// jsp_mods_init when a mod set runs on the US disc, before the guest starts; 0 = the game's own sizes.
++extern "C" { int g_jsp_mods_big_packets = 0; }
++
++// ---- ENHANCEMENT (J-Stars Mod Loader, "memory watch"): what a large mod runs out of ------------------------------------------------------
++// The game's heaps (func_0043DD88(heap, size, ...) -> a block descriptor, the block's address at +4; the heap's base at +0x0C, its end at
++// +0x10) have no end check: a pack larger than the room left is placed past the heap's end and overwrites whatever follows (a converted
++// model drawn as spikes, a corrupted menu background), or the allocation returns no block (a battle that never starts). Called from the
++// allocator's leave hook (feat_3v3.cpp jsp_six_heapalloc_leave) for every block; it logs, once per heap and caller, a block that failed or
++// runs past its heap, and once per heap when a heap that fills over several blocks passes 90 %, so a play test says which heap a mod outgrew.
++#include <map>
++#include <set>
++#include <mutex>
++namespace {
++struct HeapWatch { uint32_t base = 0, end = 0, peak = 0; int level = 0; };
++std::map<uint32_t, HeapWatch> g_heaps;
++std::set<uint64_t> g_heap_said;
++std::mutex g_heap_mu;
++}
++extern "C" void jsp_memwatch_alloc(uint32_t heap, uint32_t size, uint32_t desc, uint32_t lr)
++{
++    if (heap < 0x10000u || heap >= 0xE0000000u || size == 0) return;
++    const uint32_t base = vm_read32(heap + 0x0C), end = vm_read32(heap + 0x10);
++    if (end <= base) return;
++    std::lock_guard<std::mutex> lk(g_heap_mu);
++    if (!desc) {
++        if (g_heap_said.insert((uint64_t)heap << 32 | lr).second)
++            std::fprintf(stderr, "[mem] heap %08X (%08X..%08X, %.2f MB): a block of %.2f MB got NO memory (lr %08X): the heap is full\n", heap, base, end,
++                         (end - base) / 1048576.0, size / 1048576.0, lr);
++        return;
++    }
++    if (desc < 0x10000u || desc >= 0xE0000000u) return;
++    const uint32_t at = vm_read32(desc + 4);
++    HeapWatch& w = g_heaps[heap];
++    if (w.base != base || w.end != end) w = HeapWatch{ base, end, 0, 0 };
++    if (at < base || at >= end + 0x10000000u) return;
++    const uint64_t top = (uint64_t)at + size;
++    if (top > end) {
++        if (g_heap_said.insert((uint64_t)heap << 32 | lr).second)
++            std::fprintf(stderr, "[mem] heap %08X (%08X..%08X, %.2f MB): a block of %.2f MB at %08X runs %.2f MB PAST the heap's end (lr %08X): it overwrites the next heap\n",
++                         heap, base, end, (end - base) / 1048576.0, size / 1048576.0, at, (top - end) / 1048576.0, lr);
++        return;
++    }
++    const uint32_t used = (uint32_t)(top - base);
++    if (used <= w.peak) return;
++    w.peak = used;
++    // A heap made for its contents (one block, or filled to the byte) is full by design: only a heap that fills up over several blocks
++    // is worth a line (90 %).
++    if (at == base || used == end - base) return;
++    const int lvl = used * 10ull >= (end - base) * 9ull ? 2 : 0;
++    if (lvl > w.level) {
++        w.level = lvl;
++        std::fprintf(stderr, "[mem] heap %08X (%.2f MB) is %d %% full (%.2f MB used, last block %.2f MB, lr %08X)\n", heap, (end - base) / 1048576.0,
++                     (int)(used * 100ull / (end - base)), used / 1048576.0, size / 1048576.0, lr);
++    }
++}
